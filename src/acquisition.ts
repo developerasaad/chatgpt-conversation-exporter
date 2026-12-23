@@ -1,0 +1,426 @@
+// Copyright (c) 2026 Asaad Khan.
+// Licensed under the project's source-available license. See LICENSE.
+import {
+  chatOrigin, ExportError, object, pause, text, whole, yieldToBrowser,
+  type Chat,
+} from './model.ts';
+
+const turnCount = '25';
+const transient = new Set([408, 429, 500, 502, 503, 504]);
+const changing = new Set(['in_progress', 'pending', 'streaming']);
+
+export type RequestKind = 'session' | 'latest' | 'older' | 'check' | 'image';
+export interface RequestProgress {
+  kind: RequestKind;
+  attempt: number;
+  delay?: number;
+  status?: number;
+}
+
+interface Context {
+  chat: Chat;
+  signal: AbortSignal;
+  checkSource: () => void;
+  readAccount: () => string | null;
+  progress: (pages: number, records: number) => void;
+  requestProgress: (retry?: RequestProgress) => void;
+  fetch?: typeof fetch;
+  wait?: typeof pause;
+  timeout?: number;
+}
+
+type RecordData = Record<string, unknown>;
+interface Snapshot {
+  current_node?: string;
+  conversation_id?: string;
+  update_time?: number;
+  title?: string;
+}
+
+interface Page {
+  records: unknown[];
+  previous: boolean;
+  next: boolean;
+  cursor?: string;
+}
+
+function readSnapshot(data: RecordData, chat: Chat): Snapshot {
+  const snapshot: Snapshot = {};
+  for (const key of ['current_node', 'conversation_id'] as const) {
+    const value = data[key];
+    if (value == null) continue;
+    const parsed = text(value);
+    if (!parsed) throw new ExportError('schema');
+    snapshot[key] = parsed;
+  }
+  if (snapshot.conversation_id && snapshot.conversation_id !== chat.id) {
+    throw new ExportError('modified');
+  }
+  if (data.update_time != null) {
+    if (typeof data.update_time !== 'number' || !Number.isFinite(data.update_time)) {
+      throw new ExportError('schema');
+    }
+    snapshot.update_time = data.update_time;
+  }
+  if (data.title != null && typeof data.title !== 'string') throw new ExportError('schema');
+  if (typeof data.title === 'string' && data.title.trim()) snapshot.title = data.title;
+  return snapshot;
+}
+
+function mergeSnapshot(target: Snapshot, incoming: Snapshot): void {
+  for (const key of ['current_node', 'conversation_id', 'update_time', 'title'] as const) {
+    if (target[key] !== undefined && incoming[key] !== undefined && target[key] !== incoming[key]) {
+      throw new ExportError('modified');
+    }
+  }
+  Object.assign(target, incoming);
+}
+
+function asPage(data: RecordData): Page {
+  const info = object(data.page_info);
+  if (!Array.isArray(data.messages) || typeof info?.has_previous_page !== 'boolean' ||
+      (info.has_next_page !== undefined && typeof info.has_next_page !== 'boolean')) {
+    throw new ExportError('history');
+  }
+  const cursor = text(info.start_cursor);
+  if ((info.start_cursor != null && !cursor) ||
+      (info.has_previous_page && (!cursor || !data.messages.length))) {
+    throw new ExportError('history');
+  }
+  return {
+    records: data.messages,
+    previous: info.has_previous_page,
+    next: info.has_next_page === true,
+    ...(cursor ? { cursor } : {}),
+  };
+}
+
+async function treeBranch(data: RecordData, signal: AbortSignal): Promise<unknown[]> {
+  const mapping = object(data.mapping);
+  let node = text(data.current_node);
+  if (!mapping || !node) throw new ExportError('history');
+  const records: unknown[] = [];
+  const seen = new Set<string>();
+  while (node !== undefined) {
+    if (seen.has(node) || !Object.hasOwn(mapping, node)) throw new ExportError('history');
+    const entry = object(mapping[node]);
+    if (!entry || (entry.parent !== null && !text(entry.parent)) ||
+        !Object.hasOwn(entry, 'message') || (entry.id !== undefined && entry.id !== node)) {
+      throw new ExportError('history');
+    }
+    seen.add(node);
+    if (entry.message !== null) records.push({ id: node, message: entry.message });
+    node = text(entry.parent);
+    if (seen.size % 128 === 0) await yieldToBrowser(signal);
+  }
+  return records.reverse();
+}
+
+function pagePath(path: string, before?: string): string {
+  const params = new URLSearchParams({ num_turns: turnCount, include_has_versions: 'true' });
+  if (before) params.set('before', before);
+  return path + '?' + params;
+}
+
+function responseObject(value: unknown): RecordData {
+  const data = object(value);
+  if (!data) throw new ExportError('schema');
+  return data;
+}
+
+function fallback(error: unknown): boolean {
+  return error instanceof ExportError && (error.status === 404 || error.status === 405);
+}
+
+export function messageRecord(value: unknown): { message: RecordData; id?: string } {
+  const record = object(value);
+  if (!record) throw new ExportError('schema');
+  const message = Object.hasOwn(record, 'message') ? object(record.message) : record;
+  const candidateId = message?.id ?? record.id;
+  const id = text(candidateId);
+  if (!message || (candidateId != null && !id)) throw new ExportError('schema');
+  return { message, ...(id ? { id } : {}) };
+}
+
+export function checkMessageStatus(message: RecordData): void {
+  if (typeof message.status === 'string' && changing.has(message.status)) {
+    throw new ExportError('modified');
+  }
+}
+
+function activeAnchor(records: unknown[]): string {
+  // The pagination API returns an ordered active slice. Compare its tail as well
+  // as the server's branch and update fields when checking for concurrent edits.
+  return JSON.stringify(records.slice(-50).map(record => {
+    const { message, id } = messageRecord(record);
+    checkMessageStatus(message);
+    const metadata = object(message.metadata);
+    return [
+      id, message.author, message.recipient, message.channel, message.status, message.content,
+      metadata?.is_visually_hidden_from_conversation, metadata?.is_user_system_message,
+      metadata?.is_redacted, metadata?.attachments,
+    ];
+  }));
+}
+
+function indexPage(records: unknown[], order: Map<string, number>, first: number, older: boolean): number {
+  const pageIds = new Set<string>();
+  const added: string[] = [];
+  let overlap = 0;
+  let progressed = false;
+  for (const record of records) {
+    const { message, id } = messageRecord(record);
+    checkMessageStatus(message);
+    if (!id) {
+      progressed = true;
+      continue;
+    }
+    if (pageIds.has(id)) continue;
+    pageIds.add(id);
+    const previously = order.get(id);
+    if (previously === undefined) {
+      if (overlap) throw new ExportError('history');
+      added.push(id);
+      progressed = true;
+    } else if (previously !== first + overlap++) {
+      throw new ExportError('history');
+    }
+  }
+  if (older && !progressed) throw new ExportError('history');
+  const start = first - added.length;
+  for (const [index, id] of added.entries()) order.set(id, start + index);
+  return start;
+}
+
+function statusCode(status: number): ExportError {
+  if (status === 401) return new ExportError('signedOut', status);
+  if (status === 403) return new ExportError('denied', status);
+  if (status === 404 || status === 405) return new ExportError('inaccessible', status);
+  if (status === 429) return new ExportError('rateLimit', status);
+  return new ExportError('service', status);
+}
+
+function retryDelay(value: string | null, attempt: number): number {
+  if (!value) return 2000 * attempt;
+  const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Math.max(2000 * attempt, Number.isNaN(delay) ? 0 : delay);
+}
+
+interface History { title: string; chunks: unknown[][] }
+
+export function createAcquisition(context: Context) {
+  const { chat, signal } = context;
+  const fetchRequest = context.fetch ?? globalThis.fetch.bind(globalThis);
+  const wait = context.wait ?? pause;
+  const account = context.readAccount();
+  const root = '/backend-api/conversations/' + encodeURIComponent(chat.id);
+  const legacy = '/backend-api/conversation/' + encodeURIComponent(chat.id);
+  const sessionPath = '/api/auth/session';
+  let token: string | undefined;
+  let userId: string | undefined;
+  let latest: { path: string; snapshot: Snapshot; anchor: string; tree: boolean } | undefined;
+
+  function check(): void {
+    signal.throwIfAborted();
+    context.checkSource();
+    if (context.readAccount() !== account) throw new ExportError('modified');
+  }
+
+  async function request<T>(
+    path: string, kind: RequestKind, decode: (response: Response) => Promise<T>,
+  ): Promise<T> {
+    const url = new URL(path, chatOrigin);
+    if (url.origin !== chatOrigin || url.username || url.password) throw new ExportError('image');
+    const headers = new Headers({
+      Accept: url.pathname === '/backend-api/estuary/content' ? 'image/*, application/octet-stream' : 'application/json',
+    });
+    if (path !== sessionPath && token) {
+      headers.set('Authorization', 'Bearer ' + token);
+      if (account) headers.set('chatgpt-account-id', account);
+    }
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      check();
+      context.requestProgress({ kind, attempt });
+      const timeout = new AbortController();
+      const timer = setTimeout(() => timeout.abort(), context.timeout ?? 120_000);
+      let delay = 2000 * attempt;
+      let failure: ExportError;
+      try {
+        const response = await fetchRequest(url, {
+          method: 'GET', headers, credentials: 'same-origin', redirect: 'manual',
+          cache: 'no-store', referrerPolicy: 'no-referrer',
+          signal: AbortSignal.any([signal, timeout.signal]),
+        });
+        if (response.type === 'opaqueredirect') {
+          throw new ExportError(kind === 'session' ? 'signedOut' : 'denied');
+        }
+        if (!response.ok) {
+          delay = retryDelay(response.headers.get('Retry-After'), attempt);
+          if (response.body) void response.body.cancel().catch(() => {});
+          throw statusCode(response.status);
+        }
+        const result = await decode(response);
+        check();
+        return result;
+      } catch (error) {
+        check();
+        failure = timeout.signal.aborted ? new ExportError('timeout')
+          : error instanceof ExportError ? error
+          : error instanceof TypeError ? new ExportError('network')
+          : new ExportError('schema');
+      } finally {
+        clearTimeout(timer);
+      }
+      const retryable = failure.status === undefined
+        ? failure.code === 'network' || failure.code === 'timeout'
+        : transient.has(failure.status);
+      if (!retryable || attempt === 3 || delay > 60_000) throw failure;
+      context.requestProgress({
+        kind, attempt, delay, ...(failure.status === undefined ? {} : { status: failure.status }),
+      });
+      await wait(delay, signal);
+    }
+    throw new ExportError('service');
+  }
+
+  function get(path: string, kind: RequestKind): Promise<RecordData> {
+    return request(path, kind, async response => responseObject(await response.json()));
+  }
+
+  async function load(): Promise<History> {
+    const session = await get(sessionPath, 'session');
+    token = text(session.accessToken);
+    if (!token || !/^[\x21-\x7e]+$/.test(token)) throw new ExportError('signedOut');
+    userId = text(object(session.user)?.id);
+
+    let path = pagePath(root);
+    let data: RecordData;
+    try {
+      data = await get(path, 'latest');
+    } catch (error) {
+      if (!fallback(error)) throw error;
+      path = legacy;
+      data = await get(path, 'latest');
+    }
+    const snapshot = readSnapshot(data, chat);
+    if (data.mapping != null) {
+      const records = await treeBranch(data, signal);
+      latest = { path, snapshot: { ...snapshot }, anchor: activeAnchor(records), tree: true };
+      context.progress(1, records.length);
+      return { title: snapshot.title ?? 'ChatGPT', chunks: [records] };
+    }
+    if (!Object.hasOwn(data, 'messages')) {
+      path = pagePath(root + '/messages');
+      data = await get(path, 'latest');
+      const applicable = readSnapshot(data, chat);
+      if (applicable.title !== undefined) delete snapshot.title;
+      mergeSnapshot(snapshot, applicable);
+    }
+    let page = asPage(data);
+    if (page.next) throw new ExportError('history');
+    latest = {
+      path, snapshot: readSnapshot(data, chat), anchor: activeAnchor(page.records), tree: false,
+    };
+    const recordOrder = new Map<string, number>();
+    let first = indexPage(page.records, recordOrder, 0, false);
+    const chunks = [page.records];
+    let total = page.records.length;
+    context.progress(1, total);
+    const cursors = new Set<string>();
+    while (page.previous) {
+      const cursor = page.cursor;
+      if (!cursor || cursors.has(cursor)) throw new ExportError('history');
+      cursors.add(cursor);
+      try {
+        data = await get(pagePath(root + '/messages', cursor), 'older');
+      } catch (error) {
+        if (!fallback(error)) throw error;
+        data = await get(pagePath(root, cursor), 'older');
+      }
+      mergeSnapshot(snapshot, readSnapshot(data, chat));
+      page = asPage(data);
+      if (!page.records.length || (page.cursor && cursors.has(page.cursor))) {
+        throw new ExportError('history');
+      }
+      first = indexPage(page.records, recordOrder, first, true);
+      chunks.push(page.records);
+      total += page.records.length;
+      context.progress(chunks.length, total);
+    }
+    return { title: snapshot.title ?? 'ChatGPT', chunks: chunks.reverse() };
+  }
+
+  async function verify(): Promise<void> {
+    check();
+    if (!latest) throw new ExportError('history');
+    if (userId) {
+      const session = await get(sessionPath, 'check');
+      if (!text(session.accessToken) || text(object(session.user)?.id) !== userId) {
+        throw new ExportError('modified');
+      }
+    }
+    const data = await get(latest.path, 'check');
+    const after = readSnapshot(data, chat);
+    for (const key of ['current_node', 'conversation_id', 'update_time', 'title'] as const) {
+      if (latest.snapshot[key] !== after[key]) throw new ExportError('modified');
+    }
+    const page = latest.tree ? undefined : asPage(data);
+    if (page?.next || activeAnchor(page?.records ?? await treeBranch(data, signal)) !== latest.anchor) {
+      throw new ExportError('modified');
+    }
+    context.requestProgress();
+  }
+
+  async function image(id: string): Promise<Blob> {
+    if (!fileId(id)) throw new ExportError('image');
+    const params = new URLSearchParams({ conversation_id: chat.id, inline: 'false' });
+    const metadata = await get('/backend-api/files/download/' + encodeURIComponent(id) + '?' + params, 'image');
+    const location = typeof metadata.download_url === 'string' ? URL.parse(metadata.download_url) : null;
+    if (metadata.status !== 'success' || !location || location.origin !== chatOrigin ||
+        location.username || location.password || location.pathname !== '/backend-api/estuary/content' ||
+        location.searchParams.getAll('id').length !== 1 || location.searchParams.get('id') !== id ||
+        !location.searchParams.get('sig')) {
+      throw new ExportError('image');
+    }
+    return request(location.href, 'image', readImage);
+  }
+
+  return { load, verify, image, check };
+}
+
+export function fileId(value: unknown): value is string {
+  return typeof value === 'string' && /^file(?:_|-)[a-zA-Z0-9]{8,128}$/.test(value);
+}
+
+const imageLimit = 64 * 1024 * 1024;
+async function readImage(response: Response): Promise<Blob> {
+  const size = Number(response.headers.get('Content-Length'));
+  const type = response.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase();
+  if ((whole(size) && size > imageLimit) || !type || !response.body) {
+    if (response.body) void response.body.cancel().catch(() => {});
+    throw new ExportError('image');
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > imageLimit) {
+        await reader.cancel();
+        throw new ExportError('image');
+      }
+      // Fetch byte streams supply ArrayBuffer-backed chunks.
+      if (value.buffer instanceof ArrayBuffer) {
+        chunks.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+      } else {
+        chunks.push(new Uint8Array(value));
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return new Blob(chunks, { type });
+}

@@ -1,0 +1,70 @@
+<!doctype html>
+<!--
+Copyright (c) 2026 Asaad Khan.
+Licensed under the project's source-available license. See LICENSE.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chat Exporter</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <h1><img src="icons/32.png" alt="" width="20" height="20">Chat Exporter</h1>
+
+    <form id="configuration" novalidate>
+      <fieldset>
+        <legend>File format</legend>
+        <div class="formats">
+          <label><input type="radio" name="format" value="txt" checked><span>TXT</span></label>
+          <label><input type="radio" name="format" value="md"><span>MD</span></label>
+          <label><input type="radio" name="format" value="json"><span>JSON</span></label>
+          <label><input type="radio" name="format" value="html"><span>HTML</span></label>
+        </div>
+      </fieldset>
+
+      <div class="field">
+        <label for="range">Conversation range</label>
+        <select id="range">
+          <option value="all">Entire conversation</option>
+          <option value="10">Last 10 exchanges</option>
+          <option value="20">Last 20 exchanges</option>
+          <option value="50">Last 50 exchanges</option>
+          <option value="custom">Custom</option>
+        </select>
+      </div>
+
+      <div class="field" id="custom-field" hidden>
+        <label for="custom">Number of exchanges</label>
+        <input id="custom" inputmode="numeric" autocomplete="off" spellcheck="false" aria-describedby="form-error">
+      </div>
+
+      <label class="checkbox"><input id="images" type="checkbox">Include images</label>
+
+      <div class="actions">
+        <p id="form-error" class="error" role="status" hidden></p>
+        <button id="export" type="submit" disabled>Export conversation</button>
+        <p id="file-hint" class="hint">Downloads a TXT file.</p>
+      </div>
+    </form>
+
+    <section id="job" aria-labelledby="job-heading" hidden>
+      <div id="job-status" role="status" aria-atomic="true">
+        <h2 id="job-heading" tabindex="-1"></h2>
+        <p id="job-detail" hidden></p>
+      </div>
+      <progress id="progress" aria-label="Export progress" hidden></progress>
+      <ul id="warnings" hidden></ul>
+      <div id="file-summary" hidden>
+        <strong id="filename"></strong>
+        <p id="file-counts"></p>
+      </div>
+      <button id="job-action" type="button"></button>
+      <p id="action-error" class="error" role="status" hidden></p>
+    </section>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

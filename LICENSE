@@ -1,0 +1,66 @@
+ChatGPT Conversation Exporter Source-Available License, Version 1.0
+Copyright (c) 2026 Asaad Khan.
+
+Effective date: 2026-12-24
+
+1. Scope
+
+Asaad Khan ("Owner") offers these terms for the software and accompanying
+materials in ChatGPT Conversation Exporter to the extent the Owner owns or
+is authorized to license them ("Software"). Third-party code, dependencies
+and reference materials remain subject to their own terms and notices.
+Conversation exports, their images and other content or output are outside
+this license. Rights in that content remain with their respective holders.
+
+These terms take effect on the adoption date above. Notices added later to
+historical revisions record that adoption and leave earlier rights intact.
+
+2. Use of official versions
+
+The Owner grants you a nonexclusive, worldwide, royalty-free permission to
+inspect publicly available source, download the official Software, locally
+build and install it without modification, and use it for personal,
+professional or commercial work. This includes ordinary internal deployment
+within the same legal entity and copies needed for building, installation,
+caching and backup. You may use the Software in paid work.
+
+3. Authorized contributions
+
+If the Owner explicitly authorizes your contribution and records your
+affirmative acceptance of a specified Contributor License Agreement
+version, you may clone or fork the Software as needed for that contribution,
+make the authorized changes, build and test them locally, and submit them
+for review through GitHub. This permission is limited to that contribution
+and the copies necessary for review.
+
+4. Reserved rights
+
+Except as permitted by this license, applicable law, or the Owner's
+express authorization, all rights in the Software are reserved. This
+includes independent modifications and derivative works, redistribution
+of source or binaries, repackaging, rebranding, resale, and publication
+or distribution of unofficial versions. The Owner controls official
+releases and future licensing of the first-party Software.
+
+GitHub's terms independently permit viewing and forking public repository
+content through its service. This license leaves those platform rights,
+valid prior grants, statutory exceptions, other rights that cannot lawfully
+be restricted, and independent implementation of unprotected ideas intact.
+
+5. Termination
+
+Permissions granted to you by this license terminate if you materially
+breach its terms. You must then stop exercising those permissions unless
+the Owner reinstates them in writing. Rights independent of this license
+are unaffected. Sections 1, 4, 5 and 6 survive termination.
+
+6. Warranty and liability
+
+To the extent permitted by applicable law, the Software is provided "as
+is" and "as available", without express, implied or statutory warranties,
+including fitness for a particular purpose, merchantability and
+noninfringement. To the extent permitted by applicable law, the Owner
+is not liable under any theory of liability for losses or damages arising
+from this license or the Software, including lost data, lost profits and
+indirect, incidental, special or consequential damages. Nothing in these
+terms excludes liability or remedies that applicable law preserves.

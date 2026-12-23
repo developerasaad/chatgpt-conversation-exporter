@@ -56,7 +56,7 @@ export function savedChat(value: unknown): Chat | undefined {
   if (url?.origin !== chatOrigin || url.username || url.password ||
       url.searchParams.getAll('temporary-chat').includes('true')) return;
   const id = /^\/(?:g\/[a-zA-Z0-9-]+\/)?c\/([a-zA-Z0-9-]+)\/?$/.exec(url.pathname)?.[1];
-  return id ? { id, url: url.origin + url.pathname + url.search } : undefined;
+  return id ? { id, url: url.origin + url.pathname } : undefined;
 }
 
 export type Role = 'user' | 'assistant';
@@ -162,7 +162,7 @@ export function filename(title: string, range: Range, extension: Format | 'zip')
     shortened += character;
   }
   base = shortened.trimEnd().replace(/[. ]+$/g, '');
-  if (!base || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\s|\.|$)/i.test(base)) base = 'ChatGPT';
+  if (!base || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(base)) base = 'ChatGPT';
   return base + suffix;
 }
 
@@ -170,5 +170,5 @@ export function safeFilename(value: unknown): value is string {
   return typeof value === 'string' && /\.(?:txt|md|json|html|zip)$/.test(value) &&
     new TextEncoder().encode(value).byteLength <= 180 && !value.startsWith('.') &&
     !/[\\/:*?"<>|\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value) &&
-    !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\s|\.|$)/i.test(value);
+    !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(value);
 }

@@ -56,6 +56,36 @@ markdown.block.ruler.before('fence', 'math_block_source', (state, start, end, si
   return true;
 }, { alt: ['paragraph'] });
 
+// The table rule truncates extra cells to the header width. Keep the source
+// for that table when rendering it as a grid would discard conversation text.
+markdown.core.ruler.before('inline', 'table_source', state => {
+  if (!state.tokens.some(token => token.type === 'table_open')) return;
+  const lines = state.src.split('\n');
+  for (let index = 0; index < state.tokens.length; index++) {
+    const table = state.tokens[index];
+    if (table?.type !== 'table_open' || !table.map) continue;
+    let columns = 0;
+    let overflow = false;
+    let end = index + 1;
+    for (; end < state.tokens.length; end++) {
+      const token = state.tokens[end];
+      if (token?.type === 'table_close') break;
+      if (token?.type === 'th_open') columns++;
+      if (token?.type === 'tr_open' && columns && token.map) {
+        const row = (lines[token.map[0]] ?? '').replace(/^\s*(?:>\s*)*/, '').trim()
+          .replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+        if (row.split(/(?<!\\)\|/).length > columns) overflow = true;
+      }
+    }
+    if (!overflow) continue;
+    table.type = 'table_source';
+    table.nesting = 0;
+    table.content = lines.slice(...table.map).join('\n');
+    state.tokens.splice(index + 1, end - index);
+  }
+});
+markdown.renderer.rules.table_source = (tokens, index) => '<pre>' + escape(tokens[index]?.content ?? '') + '</pre>\n';
+
 markdown.renderer.rules.math_source = (tokens, index) => escape(tokens[index]?.content ?? '');
 markdown.renderer.rules.math_block_source = (tokens, index) =>
   '<div class="math">' + escape(tokens[index]?.content ?? '') + '</div>\n';
@@ -82,11 +112,13 @@ markdown.renderer.rules.link_close = (tokens, index) => {
   }
   return '';
 };
-markdown.renderer.rules.image = (tokens, index) => {
-  const token = tokens[index];
-  return '[Image: ' + escape(inlineText(token?.children ?? []) || token?.content || 'image') +
-    ' (' + escape(String(token?.attrGet('src') ?? '')) + ')]';
-};
+function literalImage(token?: Token): string {
+  const label = inlineText(token?.children ?? []) || token?.content || 'image';
+  const destination = token?.attrGet('src') ?? '';
+  const title = token?.attrGet('title');
+  return '[Image: ' + label + ' (' + destination + ')' + (title ? ' "' + title + '"' : '') + ']';
+}
+markdown.renderer.rules.image = (tokens, index) => escape(literalImage(tokens[index]));
 
 function inlineText(tokens: Token[]): string {
   let result = '';
@@ -114,8 +146,7 @@ function inlineText(tokens: Token[]): string {
         break;
       }
       case 'image':
-        result += '[Image: ' + (inlineText(token.children ?? []) || token.content || 'image') +
-          ' (' + (token.attrGet('src') ?? '') + ')]';
+        result += literalImage(token);
         break;
       default:
         result += token.content;

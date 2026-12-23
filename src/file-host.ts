@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import { fileLimit, object, whole } from './model.ts';
-import { boundSource, jobId, sameSource, type BoundSource } from './protocol.ts';
+import { boundSource, fromCoordinator, jobId, sameSource, type BoundSource } from './protocol.ts';
 
 interface Transfer {
   id: string;
@@ -35,8 +35,7 @@ export function createFileHost(
         return { ok: false };
       }
     }
-    // Only extension contexts without a source tab can control the file host.
-    if (sender.tab) return;
+    if (!fromCoordinator(extensionId, sender)) return;
     if (data.kind === 'release') {
       release();
       return { ok: true };

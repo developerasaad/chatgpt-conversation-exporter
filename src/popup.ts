@@ -144,13 +144,13 @@ function show(next?: DisplayJob): void {
     case 'retrieving':
       label = 'Retrieving conversation';
       description = countText(state.pages, 'page') + ' · ' + countText(state.records, 'record');
-      if (state.request) description += ' · ' + requestText(state.request);
-      description = description.replace(/ · $/, '');
+      if (requestText(state.request)) description += ' · ' + requestText(state.request);
       break;
     case 'processing': label = 'Processing conversation'; break;
     case 'images':
       label = 'Collecting images';
       description = number.format(state.done) + ' of ' + countText(state.total, 'image') + ' processed';
+      if (requestText(state.request)) description += ' · ' + requestText(state.request);
       progress.max = state.total;
       progress.value = state.done;
       break;

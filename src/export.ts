@@ -82,7 +82,8 @@ export async function exportConversation(context: ExportContext): Promise<{ blob
     ...context,
     progress: (pages, records) => update({ stage: 'retrieving', pages, records }),
     requestProgress: request => {
-      if (progress.stage === 'retrieving' || progress.stage === 'formatting') {
+      if (progress.stage === 'retrieving' || progress.stage === 'formatting' ||
+          (progress.stage === 'images' && request && (request.attempt > 1 || request.delay !== undefined))) {
         const { request: _, ...current } = progress;
         update(request ? { ...current, request } : current);
       }

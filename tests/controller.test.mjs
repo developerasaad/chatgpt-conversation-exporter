@@ -1,0 +1,384 @@
+// Copyright (c) 2026 Asaad Khan.
+// Licensed under the project's source-available license. See LICENSE.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createCoordinator } from '../src/controller.ts';
+import { createFileHost } from '../src/file-host.ts';
+import { defaults } from '../src/model.ts';
+import { deferred, url } from './fixtures.mjs';
+
+const extensionId = 'test-extension';
+const popupUrl = 'chrome-extension://' + extensionId + '/popup.html';
+const objectUrl = 'blob:chrome-extension://' + extensionId + '/file-id';
+const popupSender = { id: extensionId, url: popupUrl };
+const workerSender = { id: extensionId, url: 'chrome-extension://' + extensionId + '/background.js' };
+const source = { tabId: 5, url, documentId: 'source-document' };
+const sourceSender = {
+  id: extensionId, url, tab: { id: source.tabId }, frameId: 0, documentId: source.documentId,
+  documentLifecycle: 'active',
+};
+const id = 'f3e809ce-7e21-46bf-bd05-f3f395bcfc6b';
+const content = 'conversation bytes';
+const file = {
+  size: content.length, name: 'Test conversation.txt', exchanges: 1, messages: 2, images: 0,
+  warnings: { unsupported: 0, missing: 0, placement: 0 },
+};
+const freshBlob = () => new Blob([content], { type: 'text/plain' });
+
+function setup() {
+  const memory = {
+    job: undefined, preferences: undefined, item: undefined, running: false, injected: 0, closed: 0,
+    downloaded: [], stopped: 0, revoked: [], storedBlobs: 0, browserCancels: [],
+    tab: { url, active: true, discarded: false },
+  };
+  const offscreen = createFileHost(extensionId, blob => {
+    assert.ok(blob instanceof Blob);
+    memory.storedBlobs++;
+    return objectUrl;
+  }, url => memory.revoked.push(url));
+  const platform = {
+    extensionId, popupUrl,
+    async load() { return structuredClone(memory.job); },
+    async save(job) { memory.job = structuredClone(job); },
+    async remember(options) { memory.preferences = structuredClone(options); },
+    async tab() { return memory.tab; },
+    async inject(tab) {
+      assert.equal(tab, source.tabId);
+      memory.injected++;
+      return source.documentId;
+    },
+    async tellSource(binding, message) {
+      assert.deepEqual(binding, source);
+      if (message.kind === 'start') {
+        assert.equal(message.url, source.url);
+        assert.equal(message.id, id);
+        memory.running = true;
+        return { ok: true };
+      }
+      if (message.kind === 'probe') return { running: memory.running };
+      if (message.kind === 'stop') {
+        memory.stopped++;
+        memory.running = false;
+        return { ok: true };
+      }
+      assert.fail('Unknown source message');
+    },
+    async openFile(id, source, size) {
+      const reply = offscreen.receive({ target: 'file', kind: 'arm', id, source, size }, workerSender);
+      if (!reply?.ok) throw new Error('Arm failure');
+    },
+    async fileUrl(id) {
+      return offscreen.receive({ target: 'file', kind: 'lookup', id }, workerSender)?.url;
+    },
+    async closeFile() {
+      memory.closed++;
+      offscreen.receive({ target: 'file', kind: 'release' }, workerSender);
+    },
+    async download(url, filename) {
+      memory.downloaded.push({ url, filename });
+      memory.item = { id: 17, url, state: 'in_progress' };
+      return 17;
+    },
+    async findDownload(query) {
+      const item = memory.item;
+      if (!item || ('id' in query ? item.id !== query.id : item.url !== query.url)) return;
+      return item;
+    },
+    async cancelDownload(id) {
+      memory.browserCancels.push(id);
+      if (memory.item?.state === 'in_progress') {
+        memory.item = { ...memory.item, state: 'interrupted', error: 'USER_CANCELED' };
+      }
+    },
+    newId: () => id,
+  };
+
+  function create() {
+    const coordinator = createCoordinator(platform);
+    const send = (sender, kind, payload = {}) => coordinator.message({ target: 'worker', kind, ...payload }, sender);
+    const start = (payload = {}) => send(popupSender, 'start', { tabId: source.tabId, options: defaults, ...payload });
+    const update = (stage, payload = {}, sender = sourceSender, job = id) =>
+      send(sender, 'progress', { id: job, progress: { stage, ...payload } });
+    async function advance() {
+      assert.deepEqual(await update('retrieving', { pages: 1, records: 2 }), { ok: true });
+      assert.deepEqual(await update('processing'), { ok: true });
+      assert.deepEqual(await update('formatting'), { ok: true });
+    }
+    async function prepare(info = file) {
+      assert.deepEqual(await send(sourceSender, 'prepare', { id, file: info }), { ok: true });
+      assert.deepEqual(offscreen.receive({
+        target: 'file', kind: 'store', id, blob: structuredClone(freshBlob()),
+      }, sourceSender), { ok: true });
+    }
+    const commit = () => send(sourceSender, 'commit', { id });
+    const status = () => send(popupSender, 'status');
+    const cancel = () => send(popupSender, 'cancel', { id });
+    return { coordinator, start, update, advance, prepare, commit, status, send, cancel };
+  }
+  return { memory, offscreen, platform, create };
+}
+
+test('one job across tabs, source and option validation, and preferences on valid start only', async () => {
+  const { memory, create } = setup();
+  const api = create();
+  assert.deepEqual(await api.start({ options: { ...defaults, images: 'false' } }), { ok: false, error: 'options' });
+  assert.equal(memory.preferences, undefined);
+  memory.tab = { url: 'https://example.test', active: true };
+  assert.deepEqual(await api.start(), { ok: false, error: 'unsupported' });
+  assert.equal(memory.injected, 0);
+  memory.tab = { url, active: true };
+  const [first, second] = await Promise.all([api.start(), api.start({ tabId: 6 })]);
+  assert.deepEqual(first, { ok: true });
+  assert.deepEqual(second, { ok: false, error: 'busy' });
+  assert.equal(memory.injected, 1);
+  assert.deepEqual(memory.preferences, defaults);
+  assert.equal((await api.status()).job.state.stage, 'validating');
+});
+
+test('worker ignores foreign senders and stale IDs, and validates stage transitions and payloads', async () => {
+  const { memory, create } = setup();
+  const api = create();
+  await api.start();
+  assert.equal(api.coordinator.message({ target: 'worker', kind: 'status' }, { ...popupSender, id: 'foreign' }), undefined);
+  assert.deepEqual(await api.update('formatting'), { ok: false, error: 'options' });
+  assert.deepEqual(await api.update('retrieving', { pages: 1, records: 2 },
+    { ...sourceSender, documentId: 'different-document' }), { ok: false, error: 'interrupted' });
+  assert.deepEqual(await api.update('retrieving', { pages: 1, records: 2 },
+    { ...sourceSender, frameId: 1 }), { ok: false, error: 'interrupted' });
+  assert.deepEqual(await api.update('retrieving', { pages: 1, records: 2 },
+    { ...sourceSender, documentLifecycle: 'cached' }), { ok: false, error: 'interrupted' });
+  assert.deepEqual(await api.update('retrieving', { pages: 1, records: 2 }, sourceSender,
+    'e17f7e64-6e27-4f61-ac44-09fe7a3fddee'), { ok: false, error: 'interrupted' });
+  assert.deepEqual(await api.update('retrieving', { pages: -1, records: 2 }), { ok: false, error: 'options' });
+  assert.deepEqual(await api.update('retrieving', { pages: 1, records: 2, token: 'ignored' }), { ok: true });
+  assert.deepEqual(await api.update('retrieving', { pages: 0, records: 1 }), { ok: false, error: 'options' });
+  assert.equal(memory.job.state.records, 2);
+  assert.doesNotMatch(JSON.stringify(memory.job), /token|ignored/);
+});
+
+test('offscreen host accepts the Blob only from the armed document and job, then releases it', () => {
+  const { memory, offscreen } = setup();
+  const arm = { target: 'file', kind: 'arm', id, source, size: file.size };
+  assert.equal(offscreen.receive(arm, sourceSender), undefined);
+  assert.equal(offscreen.receive(arm, popupSender), undefined);
+  assert.deepEqual(offscreen.receive(arm, workerSender), { ok: true });
+  const store = { target: 'file', kind: 'store', id, blob: freshBlob() };
+  assert.deepEqual(offscreen.receive(store, workerSender), { ok: false });
+  assert.deepEqual(offscreen.receive({ ...store, blob: new Blob() }, sourceSender), { ok: false });
+  assert.deepEqual(offscreen.receive(store, { ...sourceSender, url: 'https://chatgpt.com/c/other' }), { ok: false });
+  assert.deepEqual(offscreen.receive(store, sourceSender), { ok: true });
+  assert.deepEqual(offscreen.receive(store, sourceSender), { ok: false });
+  assert.equal(memory.storedBlobs, 1);
+  offscreen.release();
+  offscreen.release();
+  assert.deepEqual(memory.revoked, [objectUrl]);
+});
+
+test('handoff is exactly once, and real completion reconciles after a wake with warnings and actual filename', async () => {
+  const { memory, create } = setup();
+  const api = create();
+  await api.start();
+  await api.advance();
+  await api.prepare({ ...file, warnings: { ...file.warnings, missing: 1 }, raw: content, credential: 'discard me' });
+  assert.deepEqual(await api.commit(), { ok: true });
+  assert.deepEqual(await api.commit(), { ok: false, error: 'interrupted' });
+  assert.equal((await api.status()).job.state.stage, 'downloading');
+  assert.deepEqual(memory.downloaded, [{ url: objectUrl, filename: file.name }]);
+  assert.deepEqual(memory.revoked, []);
+  assert.doesNotMatch(JSON.stringify(await api.status()), /blob:|chrome-extension:|documentId|test-conversation/);
+  assert.doesNotMatch(JSON.stringify(memory.job), /credential|discard me|conversation bytes|test-token/);
+  memory.item = { ...memory.item, state: 'complete', filename: '/private/downloads/Test conversation (1).txt' };
+  memory.running = false;
+  const reopened = create();
+  const result = (await reopened.status()).job;
+  assert.deepEqual(result.state, { stage: 'warnings' });
+  assert.equal(result.file.name, 'Test conversation (1).txt');
+  assert.deepEqual(memory.revoked, [objectUrl]);
+  assert.doesNotMatch(JSON.stringify(memory.job), /blob:|\/private\/downloads/);
+  await reopened.send(popupSender, 'dismiss', { id });
+  assert.equal((await reopened.status()).job, null);
+});
+
+test('a fast browser completion after launch is observed even if no download event is delivered', async () => {
+  const { memory, platform, create } = setup();
+  const download = platform.download;
+  platform.download = async (...args) => {
+    const id = await download(...args);
+    memory.item.state = 'complete';
+    return id;
+  };
+  const api = create();
+  await api.start();
+  await api.advance();
+  await api.prepare();
+  await api.commit();
+  assert.equal((await api.status()).job.state.stage, 'completed');
+  assert.deepEqual(memory.revoked, [objectUrl]);
+});
+
+test('cancellation before initiation releases the file and prevents any browser request', async t => {
+  await t.test('prepared file', async () => {
+    const { memory, create } = setup();
+    const api = create();
+    await api.start();
+    await api.advance();
+    await api.prepare();
+    await api.cancel();
+    assert.equal((await api.status()).job.state.stage, 'cancelled');
+    await api.commit();
+    assert.equal(memory.downloaded.length, 0);
+    assert.equal(memory.stopped, 1);
+    assert.deepEqual(memory.revoked, [objectUrl]);
+  });
+  await t.test('cancel during commit before browser initiation', async () => {
+    const { memory, platform, create } = setup();
+    const committing = deferred();
+    const resume = deferred();
+    const lookup = platform.fileUrl;
+    platform.fileUrl = async id => {
+      committing.resolve();
+      await resume.promise;
+      return lookup(id);
+    };
+    const api = create();
+    await api.start();
+    await api.advance();
+    await api.prepare();
+    const commit = api.commit();
+    await committing.promise;
+    const cancelling = api.cancel();
+    resume.resolve();
+    await Promise.all([commit, cancelling]);
+    assert.equal((await api.status()).job.state.stage, 'cancelled');
+    assert.deepEqual(memory.downloaded, []);
+  });
+});
+
+test('browser cancellation uses the final download state, including a completion race', async t => {
+  for (const completes of [false, true]) {
+    await t.test(completes ? 'completion wins' : 'cancellation wins', async () => {
+      const { memory, platform, create } = setup();
+      const api = create();
+      await api.start();
+      await api.advance();
+      await api.prepare();
+      await api.commit();
+      await api.status();
+      if (completes) {
+        platform.cancelDownload = async id => {
+          memory.browserCancels.push(id);
+          memory.item = { ...memory.item, state: 'complete' };
+          throw new Error('Already finished');
+        };
+      }
+      await api.cancel();
+      assert.deepEqual(memory.browserCancels, [17]);
+      assert.equal((await api.status()).job.state.stage, completes ? 'completed' : 'cancelled');
+      assert.deepEqual(memory.revoked, [objectUrl]);
+    });
+  }
+});
+
+test('waiting for the browser ID preserves the file and acts on cancellation when the ID arrives', async () => {
+  const { memory, platform, create } = setup();
+  const completion = deferred();
+  platform.download = async (url, filename) => {
+    memory.downloaded.push({ url, filename });
+    const id = await completion.promise;
+    memory.item = { id, url, state: 'in_progress' };
+    return id;
+  };
+  const api = create();
+  await api.start();
+  await api.advance();
+  await api.prepare();
+  await api.commit();
+  await api.cancel();
+  assert.deepEqual((await api.status()).job.state, { stage: 'downloading', cancelling: true });
+  assert.deepEqual(memory.revoked, []);
+  completion.resolve(17);
+  await api.coordinator.downloadChanged(17, objectUrl);
+  assert.equal((await api.status()).job.state.stage, 'cancelled');
+  assert.deepEqual(memory.browserCancels, [17]);
+  assert.deepEqual(memory.revoked, [objectUrl]);
+});
+
+test('a suspended worker recovers the download by object URL before the ID was persisted', async () => {
+  const { memory, platform, create } = setup();
+  platform.download = (url, filename) => {
+    memory.downloaded.push({ url, filename });
+    memory.item = { id: 18, url, state: 'in_progress' };
+    return new Promise(() => {});
+  };
+  const api = create();
+  await api.start();
+  await api.advance();
+  await api.prepare();
+  await api.commit();
+  assert.equal(memory.job.state.browserId, undefined);
+  const awake = create();
+  assert.equal((await awake.status()).job.state.stage, 'downloading');
+  assert.equal(memory.job.state.browserId, 18);
+  memory.item.state = 'complete';
+  await awake.coordinator.downloadChanged(18);
+  assert.equal((await awake.status()).job.state.stage, 'completed');
+  assert.equal(memory.downloaded.length, 1);
+});
+
+test('worker wake distinguishes a valid active source from an orphaned job', async () => {
+  const { memory, create } = setup();
+  const api = create();
+  await api.start();
+  await api.update('retrieving', { pages: 3, records: 60 });
+  const awake = create();
+  assert.deepEqual((await awake.status()).job.state, { stage: 'retrieving', pages: 3, records: 60 });
+  memory.running = false;
+  const orphan = create();
+  assert.deepEqual((await orphan.status()).job.state, { stage: 'failed', error: 'interrupted' });
+  assert.equal(memory.downloaded.length, 0);
+});
+
+test('navigation interrupts before handoff, while closing the source after handoff preserves the download', async t => {
+  for (const committed of [false, true]) {
+    await t.test(committed ? 'after handoff' : 'before handoff', async () => {
+      const { memory, create } = setup();
+      const api = create();
+      await api.start();
+      await api.advance();
+      await api.prepare();
+      if (committed) await api.commit();
+      await api.coordinator.sourceChanged(source.tabId, url);
+      await api.coordinator.sourceChanged(source.tabId);
+      assert.equal((await api.status()).job.state.stage, committed ? 'downloading' : 'failed');
+      assert.equal(memory.downloaded.length, committed ? 1 : 0);
+      if (committed) {
+        assert.deepEqual(memory.revoked, []);
+        memory.item.state = 'complete';
+        await api.coordinator.downloadChanged(17);
+        assert.equal((await api.status()).job.state.stage, 'completed');
+      }
+      assert.deepEqual(memory.revoked, [objectUrl]);
+    });
+  }
+});
+
+test('browser rejection and interruption fail the job and clean up resources', async t => {
+  for (const rejected of [false, true]) {
+    await t.test(rejected ? 'rejected' : 'interrupted', async () => {
+      const { memory, platform, create } = setup();
+      if (rejected) platform.download = async () => { throw new Error('Chrome denied request'); };
+      const api = create();
+      await api.start();
+      await api.advance();
+      await api.prepare();
+      await api.commit();
+      await api.status();
+      if (!rejected) {
+        memory.item = { ...memory.item, state: 'interrupted', error: 'FILE_FAILED' };
+        await api.coordinator.downloadChanged(17);
+      }
+      assert.deepEqual((await api.status()).job.state, { stage: 'failed', error: 'download' });
+      assert.deepEqual(memory.revoked, [objectUrl]);
+    });
+  }
+});

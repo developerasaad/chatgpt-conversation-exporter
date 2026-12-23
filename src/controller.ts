@@ -72,17 +72,20 @@ export function createCoordinator(platform: CoordinatorPlatform) {
     current = job;
   }
 
-  async function probe(job: Job): Promise<boolean> {
+  async function probe(job: Job): Promise<ErrorCode | undefined> {
     const source = boundSource(job.source);
-    if (!source || invalidSource === job.id) return false;
+    if (!source) return 'interrupted';
+    if (invalidSource === job.id) return 'changed';
     try {
       const tab = await platform.tab(source.tabId);
       if (tab.discarded || savedChat(tab.url)?.url !== source.url ||
-          (tab.pendingUrl !== undefined && savedChat(tab.pendingUrl)?.url !== source.url)) return false;
+          (tab.pendingUrl !== undefined && savedChat(tab.pendingUrl)?.url !== source.url)) return 'changed';
       const reply = object(await platform.tellSource(source, { kind: 'probe', id: job.id, url: source.url }));
-      return reply?.running === true && invalidSource !== job.id;
+      if (invalidSource === job.id) return 'changed';
+      if (reply?.running === true) return;
+      return errorCode(reply?.error) ? reply.error : 'interrupted';
     } catch {
-      return false;
+      return 'interrupted';
     }
   }
 
@@ -134,8 +137,9 @@ export function createCoordinator(platform: CoordinatorPlatform) {
     } else if (job.state.stage === 'downloading') {
       await reconcile(true);
       if (current?.state.stage === 'downloading' && current.state.cancelling) await cancelBrowser(current);
-    } else if (!await probe(job)) {
-      await stopSource(job, { stage: 'failed', error: 'interrupted' });
+    } else {
+      const error = await probe(job);
+      if (error) await stopSource(job, { stage: 'failed', error });
     }
   }
 
@@ -227,9 +231,10 @@ export function createCoordinator(platform: CoordinatorPlatform) {
     if (job.state.stage !== 'formatting' || !job.file) return rejected('file');
     const url = await platform.fileUrl(job.id);
     if (!url?.startsWith('blob:chrome-extension://' + platform.extensionId + '/')) return rejected('file');
-    if (!await probe(job)) {
-      await stopSource(job, { stage: 'failed', error: 'changed' });
-      return rejected('changed');
+    const error = await probe(job);
+    if (error) {
+      await stopSource(job, { stage: 'failed', error });
+      return rejected(error);
     }
     await save({ ...job, state: { stage: 'downloading', url } });
     if (cancelIntent === job.id || invalidSource === job.id) {

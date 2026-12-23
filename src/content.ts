@@ -4,13 +4,14 @@ import { exportConversation } from './export.ts';
 import {
   errorCode, ExportError, failureCode, object, optionsFrom, savedChat, type Chat, type Options,
 } from './model.ts';
-import { jobId, type Progress } from './protocol.ts';
+import { fromCoordinator, jobId, type Progress } from './protocol.ts';
 
 interface RunningJob {
   id: string;
   chat: Chat;
   controller: AbortController;
   account: string | null;
+  search: string;
 }
 
 function readAccount(): string | null {
@@ -26,7 +27,9 @@ function readAccount(): string | null {
 
 function checkSource(job: RunningJob): void {
   job.controller.signal.throwIfAborted();
-  if (savedChat(location.href)?.url !== job.chat.url) throw new ExportError('changed');
+  if (savedChat(location.href)?.url !== job.chat.url || location.search !== job.search) {
+    throw new ExportError('changed');
+  }
   if (readAccount() !== job.account) throw new ExportError('modified');
 }
 
@@ -50,7 +53,8 @@ function listen(): void {
     const { signal } = controller;
     const invalidate = () => controller.abort(new ExportError('changed'));
     const navigate = (event: NavigateEvent) => {
-      if (!event.destination.sameDocument || savedChat(event.destination.url)?.url !== chat.url) invalidate();
+      if (!event.destination.sameDocument || savedChat(event.destination.url)?.url !== chat.url ||
+          new URL(event.destination.url).search !== job.search) invalidate();
     };
     window.addEventListener('pagehide', invalidate, { once: true });
     window.navigation?.addEventListener('navigate', navigate);
@@ -83,30 +87,32 @@ function listen(): void {
 
   chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
     const data = object(message);
-    if (data?.target !== 'source' || sender.id !== chrome.runtime.id || sender.tab || !jobId(data.id)) return;
+    if (data?.target !== 'source' || !fromCoordinator(chrome.runtime.id, sender) || !jobId(data.id)) return;
     if (data.kind === 'stop' && running?.id === data.id) {
       running.controller.abort(new ExportError('interrupted'));
       // A cancelled pipeline cannot publish. A new job need not wait for its cleanup.
       running = undefined;
       respond({ ok: true });
     } else if (data.kind === 'probe') {
-      let valid = false;
-      try {
-        if (running?.id === data.id && running.chat.url === data.url) {
+      if (running?.id !== data.id || running.chat.url !== data.url) {
+        respond({ running: false, error: 'interrupted' });
+      } else {
+        try {
           checkSource(running);
-          valid = true;
+          respond({ running: true });
+        } catch (cause) {
+          respond({ running: false, error: failureCode(cause, 'changed') });
         }
-      } catch {
-        // The coordinator settles an invalid source.
       }
-      respond({ running: valid });
     } else if (data.kind === 'start') {
       const chat = savedChat(location.href);
       const options = optionsFrom(data.options);
       if (running || !chat || chat.url !== data.url || !options) {
         respond({ ok: false });
       } else {
-        running = { id: data.id, chat, controller: new AbortController(), account: readAccount() };
+        running = {
+          id: data.id, chat, controller: new AbortController(), account: readAccount(), search: location.search,
+        };
         respond({ ok: true });
         void run(running, options);
       }

@@ -81,18 +81,19 @@ function eligible(message: Record<string, unknown>): Message<SourcePart> | undef
         continue;
       }
       const part = object(raw);
-      if (!part || !text(part.content_type)) throw new ExportError('schema');
-      if (part.content_type === 'image_asset_pointer') {
+      const partType = text(part?.content_type);
+      if (!part || !partType) throw new ExportError('schema');
+      if (partType === 'image_asset_pointer') {
         parts.push(asset(part.asset_pointer));
-      } else if (part.content_type === 'text') {
+      } else if (partType === 'text') {
         if (typeof part.text !== 'string') throw new ExportError('schema');
         parts.push({ type: 'text', text: part.text });
       } else {
-        if (internalTypes.has(String(part.content_type))) continue;
+        if (internalTypes.has(partType)) continue;
         if (typeof part.text === 'string') parts.push({ type: 'text', text: part.text });
         parts.push({
           type: 'marker', reason: 'unsupported',
-          description: unsupportedParts.get(String(part.content_type)) ?? 'Unsupported message content',
+          description: unsupportedParts.get(partType) ?? 'Unsupported message content',
         });
       }
     }

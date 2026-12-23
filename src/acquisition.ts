@@ -83,7 +83,7 @@ function asPage(data: RecordData): Page {
     throw new ExportError('history');
   }
   const cursor = text(info.start_cursor);
-  if ((info.start_cursor != null && !cursor) ||
+  if ((info.start_cursor != null && typeof info.start_cursor !== 'string') ||
       (info.has_previous_page && (!cursor || !data.messages.length))) {
     throw new ExportError('history');
   }
@@ -148,10 +148,11 @@ export function checkMessageStatus(message: RecordData): void {
   }
 }
 
-function activeAnchor(records: unknown[]): string {
+function activeAnchor(records: unknown[], tree: boolean): string {
   // The pagination API returns an ordered active slice. Compare its tail as well
   // as the server's branch and update fields when checking for concurrent edits.
-  return JSON.stringify(records.slice(-50).map(record => {
+  const relevant = tree ? records.slice(-50) : records;
+  return records.length + ':' + JSON.stringify(relevant.map(record => {
     const { message, id } = messageRecord(record);
     checkMessageStatus(message);
     const metadata = object(message.metadata);
@@ -218,7 +219,7 @@ export function createAcquisition(context: Context) {
   const sessionPath = '/api/auth/session';
   let token: string | undefined;
   let userId: string | undefined;
-  let latest: { path: string; snapshot: Snapshot; anchor: string; tree: boolean } | undefined;
+  let latest: { path: string; snapshot: Snapshot; anchor: string; tree: boolean; previous?: boolean } | undefined;
 
   function check(): void {
     signal.throwIfAborted();
@@ -305,11 +306,11 @@ export function createAcquisition(context: Context) {
     const snapshot = readSnapshot(data, chat);
     if (data.mapping != null) {
       const records = await treeBranch(data, signal);
-      latest = { path, snapshot: { ...snapshot }, anchor: activeAnchor(records), tree: true };
+      latest = { path, snapshot: { ...snapshot }, anchor: activeAnchor(records, true), tree: true };
       context.progress(1, records.length);
       return { title: snapshot.title ?? 'ChatGPT', chunks: [records] };
     }
-    if (!Object.hasOwn(data, 'messages')) {
+    if (data.messages == null) {
       path = pagePath(root + '/messages');
       data = await get(path, 'latest');
       const applicable = readSnapshot(data, chat);
@@ -319,7 +320,7 @@ export function createAcquisition(context: Context) {
     let page = asPage(data);
     if (page.next) throw new ExportError('history');
     latest = {
-      path, snapshot: readSnapshot(data, chat), anchor: activeAnchor(page.records), tree: false,
+      path, snapshot: readSnapshot(data, chat), anchor: activeAnchor(page.records, false), tree: false, previous: page.previous,
     };
     const recordOrder = new Map<string, number>();
     let first = indexPage(page.records, recordOrder, 0, false);
@@ -353,11 +354,9 @@ export function createAcquisition(context: Context) {
   async function verify(): Promise<void> {
     check();
     if (!latest) throw new ExportError('history');
-    if (userId) {
-      const session = await get(sessionPath, 'check');
-      if (!text(session.accessToken) || text(object(session.user)?.id) !== userId) {
-        throw new ExportError('modified');
-      }
+    const session = await get(sessionPath, 'check');
+    if (!text(session.accessToken) || text(object(session.user)?.id) !== userId) {
+      throw new ExportError('modified');
     }
     const data = await get(latest.path, 'check');
     const after = readSnapshot(data, chat);
@@ -365,7 +364,8 @@ export function createAcquisition(context: Context) {
       if (latest.snapshot[key] !== after[key]) throw new ExportError('modified');
     }
     const page = latest.tree ? undefined : asPage(data);
-    if (page?.next || activeAnchor(page?.records ?? await treeBranch(data, signal)) !== latest.anchor) {
+    if (page?.next || page?.previous !== latest.previous ||
+        activeAnchor(page?.records ?? await treeBranch(data, signal), latest.tree) !== latest.anchor) {
       throw new ExportError('modified');
     }
     context.requestProgress();

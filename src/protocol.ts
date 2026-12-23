@@ -7,7 +7,7 @@ import { fileLimit, object, safeFilename, savedChat, text, whole, type ErrorCode
 export type Progress =
   | { stage: 'retrieving'; pages: number; records: number; request?: RequestProgress }
   | { stage: 'processing' }
-  | { stage: 'images'; done: number; total: number }
+  | { stage: 'images'; done: number; total: number; request?: RequestProgress }
   | { stage: 'formatting'; packaging?: true; checking?: true; request?: RequestProgress };
 
 export interface FileInfo {
@@ -44,7 +44,7 @@ export function active(state: JobState | DisplayJob['state']): boolean {
 }
 
 export function jobId(value: unknown): value is string {
-  return typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
+  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 }
 export function boundSource(value: unknown): BoundSource | undefined {
   const data = object(value);
@@ -52,6 +52,11 @@ export function boundSource(value: unknown): BoundSource | undefined {
   const documentId = text(data?.documentId);
   if (!whole(data?.tabId) || !chat || !documentId) return;
   return { tabId: data.tabId, url: chat.url, documentId };
+}
+
+export function fromCoordinator(extensionId: string, sender: chrome.runtime.MessageSender): boolean {
+  return sender.id === extensionId && !sender.tab && !sender.documentId &&
+    (sender.url === undefined || sender.url === 'chrome-extension://' + extensionId + '/background.js');
 }
 
 export function sameSource(source: BoundSource, sender: chrome.runtime.MessageSender): boolean {
@@ -97,11 +102,14 @@ export function progressFrom(value: unknown): Progress | undefined {
       };
     }
     case 'processing': return { stage: 'processing' };
-    case 'images':
+    case 'images': {
+      const request = requestFrom(data.request);
+      if (data.request !== undefined && request?.kind !== 'image') return;
       if (whole(data.done) && whole(data.total) && data.total > 0 && data.done <= data.total) {
-        return { stage: 'images', done: data.done, total: data.total };
+        return { stage: 'images', done: data.done, total: data.total, ...(request ? { request } : {}) };
       }
       return;
+    }
     default: return;
   }
 }

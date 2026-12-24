@@ -1,7 +1,9 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import type { FileWarnings } from '../export/files.ts';
-import { archiveEntryLimit, errorCode, fileLimit, object, safeFilename, savedChat, text, whole, type ErrorCode } from './model.ts';
+import {
+  archiveEntryLimit, chatOrigin, errorCode, fileLimit, object, safeFilename, savedChat, text, whole, type ErrorCode,
+} from './model.ts';
 
 const requestKinds = ['session', 'latest', 'older', 'check', 'fileMetadata', 'fileBytes', 'publicImage'] as const;
 export type RequestKind = typeof requestKinds[number];
@@ -71,9 +73,10 @@ export function fromCoordinator(extensionId: string, sender: chrome.runtime.Mess
     (sender.url === undefined || sender.url === 'chrome-extension://' + extensionId + '/background/service-worker.js');
 }
 
-export function sameSource(source: BoundSource, sender: chrome.runtime.MessageSender): boolean {
-  return sender.tab?.id === source.tabId && sender.frameId === 0 && sender.documentId === source.documentId &&
-    savedChat(sender.url)?.url === source.url &&
+export function sameSource(source: BoundSource, sender: chrome.runtime.MessageSender, conversationUrl: unknown): boolean {
+  // Chrome can retain the isolated context's original sender.url across pushState.
+  return sender.origin === chatOrigin && sender.tab?.id === source.tabId &&
+    sender.frameId === 0 && sender.documentId === source.documentId && conversationUrl === source.url &&
     (!sender.documentLifecycle || sender.documentLifecycle === 'active');
 }
 

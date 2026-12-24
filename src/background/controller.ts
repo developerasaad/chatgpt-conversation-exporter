@@ -294,7 +294,7 @@ export function createCoordinator(platform: CoordinatorPlatform) {
     const handleSourceMessage = () => enqueue(async () => {
       const job = current;
       const source = boundSource(job?.source);
-      if (!job || job.id !== data.id || !source || !sameSource(source, sender) ||
+      if (!job || job.id !== data.id || !source || !sameSource(source, sender, data.url) ||
           !active(job.state) || job.state.stage === 'downloading') return rejected('interrupted');
       if (cancelIntent === job.id || invalidSource === job.id) return rejected('interrupted');
 

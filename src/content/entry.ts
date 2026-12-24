@@ -33,10 +33,10 @@ function checkSource(job: RunningJob): void {
   if (readAccount() !== job.account) throw new ExportError('modified');
 }
 
-async function requireReply(target: 'worker' | 'file', id: string, payload: object): Promise<void> {
+async function requireReply(target: 'worker' | 'file', job: RunningJob, payload: object): Promise<void> {
   let response: Record<string, unknown> | undefined;
   try {
-    response = object(await chrome.runtime.sendMessage({ target, id, ...payload }));
+    response = object(await chrome.runtime.sendMessage({ target, id: job.id, url: job.chat.url, ...payload }));
   } catch {
     throw new ExportError(target === 'file' ? 'file' : 'interrupted');
   }
@@ -61,7 +61,8 @@ function listen(): void {
     let reports: Promise<void> = Promise.resolve();
     function report(progress: Progress) {
       reports = reports.then(async () => {
-        if (!signal.aborted) await requireReply('worker', id, { kind: 'progress', progress });
+        checkSource(job);
+        await requireReply('worker', job, { kind: 'progress', progress });
       }).catch(error => controller.abort(error));
     }
     try {
@@ -70,14 +71,15 @@ function listen(): void {
       });
       await reports;
       checkSource(job);
-      await requireReply('worker', id, { kind: 'prepare', file: info });
+      await requireReply('worker', job, { kind: 'prepare', file: info });
       checkSource(job);
-      await requireReply('file', id, { kind: 'store', blob });
+      await requireReply('file', job, { kind: 'store', blob });
       checkSource(job);
-      await requireReply('worker', id, { kind: 'commit' });
+      await requireReply('worker', job, { kind: 'commit' });
     } catch (cause) {
       controller.abort(cause);
-      await requireReply('worker', id, { kind: 'failed', error: failureCode(cause, 'file') }).catch(() => {});
+      // A navigation failure still belongs to the route bound at start.
+      await requireReply('worker', job, { kind: 'failed', error: failureCode(cause, 'file') }).catch(() => {});
     } finally {
       window.removeEventListener('pagehide', invalidate);
       window.navigation?.removeEventListener('navigate', navigate);

@@ -26,7 +26,7 @@ export function createFileHost(
     const data = object(value);
     if (data?.target !== 'file' || sender.id !== extensionId) return;
     if (data.kind === 'store') {
-      if (!transfer || transfer.id !== data.id || transfer.url || !sameSource(transfer.source, sender) ||
+      if (!transfer || transfer.id !== data.id || transfer.url || !sameSource(transfer.source, sender, data.url) ||
           !(data.blob instanceof Blob) || data.blob.size !== transfer.size) return { ok: false };
       try {
         transfer.url = createUrl(data.blob);

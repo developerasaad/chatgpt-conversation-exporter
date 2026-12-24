@@ -7,7 +7,7 @@ import { createCoordinator } from '../src/background/controller.ts';
 import { createFileHost } from '../src/offscreen/file-host.ts';
 import { defaults } from '../src/shared/model.ts';
 import { display, storedJob } from '../src/shared/protocol.ts';
-import { deferred, url } from './fixtures.mjs';
+import { deferred, json, page, record, simulated, url } from './fixtures.mjs';
 
 const extensionId = 'test-extension';
 const popupUrl = 'chrome-extension://' + extensionId + '/popup/index.html';
@@ -18,7 +18,7 @@ const workerSender = { id: extensionId, url: 'chrome-extension://' + extensionId
 const source = { tabId: 5, url, documentId: 'source-document' };
 const sourceSender = {
   id: extensionId, url, tab: { id: source.tabId }, frameId: 0, documentId: source.documentId,
-  documentLifecycle: 'active',
+  documentLifecycle: 'active', origin: 'https://chatgpt.com',
 };
 const id = 'f3e809ce-7e21-46bf-bd05-f3f395bcfc6b';
 const nextId = 'e17f7e64-6e27-4f61-ac44-09fe7a3fddee';
@@ -102,7 +102,8 @@ function setup() {
 
   function create() {
     const coordinator = createCoordinator(platform);
-    const send = (sender, kind, payload = {}) => coordinator.message({ target: 'worker', kind, ...payload }, sender);
+    const send = (sender, kind, payload = {}) =>
+      coordinator.message({ target: 'worker', kind, ...(sender.tab ? { url: sender.url } : {}), ...payload }, sender);
     const start = (payload = {}) => send(popupSender, 'start', { tabId: source.tabId, options: defaults, ...payload });
     const update = (stage, payload = {}, sender = sourceSender, job = id) =>
       send(sender, 'progress', { id: job, progress: { stage, ...payload } });
@@ -114,7 +115,7 @@ function setup() {
     async function prepare(info = file) {
       assert.deepEqual(await send(sourceSender, 'prepare', { id, file: info }), { ok: true });
       assert.deepEqual(offscreen.receive({
-        target: 'file', kind: 'store', id, blob: structuredClone(freshBlob()),
+        target: 'file', kind: 'store', id, url, blob: structuredClone(freshBlob()),
       }, sourceSender), { ok: true });
     }
     const commit = () => send(sourceSender, 'commit', { id });
@@ -185,6 +186,10 @@ test('worker ignores foreign senders and stale IDs, and validates stage transiti
     { ...sourceSender, frameId: 1 }), { ok: false, error: 'interrupted' });
   assert.deepEqual(await api.update('retrieving', { pages: 1, records: 2 },
     { ...sourceSender, documentLifecycle: 'cached' }), { ok: false, error: 'interrupted' });
+  assert.deepEqual(await api.update('retrieving', { pages: 1, records: 2 },
+    { ...sourceSender, origin: 'https://example.test' }), { ok: false, error: 'interrupted' });
+  assert.deepEqual(await api.send(sourceSender, 'failed', { id, url: nextUrl, error: 'changed' }),
+    { ok: false, error: 'interrupted' });
   assert.deepEqual(await api.update('retrieving', { pages: 1, records: 2 }, sourceSender,
     'e17f7e64-6e27-4f61-ac44-09fe7a3fddee'), { ok: false, error: 'interrupted' });
   assert.deepEqual(await api.update('retrieving', { pages: -1, records: 2 }), { ok: false, error: 'options' });
@@ -243,10 +248,11 @@ test('offscreen host accepts the Blob only from the armed document and job, then
   assert.equal(offscreen.receive(arm, sourceSender), undefined);
   assert.equal(offscreen.receive(arm, popupSender), undefined);
   assert.deepEqual(offscreen.receive(arm, workerSender), { ok: true });
-  const store = { target: 'file', kind: 'store', id, blob: freshBlob() };
+  const store = { target: 'file', kind: 'store', id, url, blob: freshBlob() };
   assert.deepEqual(offscreen.receive(store, workerSender), { ok: false });
   assert.deepEqual(offscreen.receive({ ...store, blob: new Blob() }, sourceSender), { ok: false });
-  assert.deepEqual(offscreen.receive(store, { ...sourceSender, url: 'https://chatgpt.com/c/other' }), { ok: false });
+  assert.deepEqual(offscreen.receive({ ...store, url: nextUrl }, sourceSender), { ok: false });
+  assert.deepEqual(offscreen.receive(store, { ...sourceSender, origin: 'https://example.test' }), { ok: false });
   assert.deepEqual(offscreen.receive(store, sourceSender), { ok: true });
   assert.deepEqual(offscreen.receive(store, sourceSender), { ok: false });
   assert.equal(memory.storedBlobs, 1);
@@ -472,6 +478,144 @@ test('browser rejection and interruption fail the job and clean up resources', a
   }
 });
 
+test('the injected source exports across SPA navigation, cancellation and tab changes', { timeout: 30_000 }, async t => {
+  const { build } = await import('esbuild');
+  const { fileURLToPath } = await import('node:url');
+  const { JSDOM } = await import('jsdom');
+  const { outputFiles: [bundle] } = await build({
+    entryPoints: [fileURLToPath(new URL('../src/content/entry.ts', import.meta.url))],
+    bundle: true, write: false, platform: 'browser', format: 'iife', target: 'chrome148',
+  });
+  const { memory, platform, create, offscreen } = setup();
+  const api = create();
+  const documents = new Map();
+  const runs = new Map();
+  let sequence = 0;
+  let activeTab = source.tabId;
+  platform.newId = () => 'f3e809ce-7e21-46bf-bd05-' + String(++sequence).padStart(12, '0');
+
+  function openDocument(tabId, initialUrl) {
+    const { window } = new JSDOM('', { url: initialUrl, runScripts: 'outside-only' });
+    t.after(() => window.close());
+    const documentId = 'document-' + tabId;
+    const navigation = new window.EventTarget();
+    const listeners = [];
+    // Chromium sends the isolated script context URL, which can outlive a pushState navigation.
+    const sender = { ...sourceSender, url: initialUrl, origin: new URL(initialUrl).origin,
+      tab: { id: tabId }, documentId };
+    const history = simulated(request => {
+      assert.equal(request.pathname, '/backend-api/conversations/' + window.location.pathname.split('/').at(-1));
+      return json(page([record('question', 'user', 'Question'), record('reply', 'assistant', 'Answer')]));
+    });
+    const document = {
+      window, sender, listeners, documentId, requests: history.calls, pending: undefined, failureReply: undefined,
+      navigate(destination) {
+        const event = new window.Event('navigate');
+        Object.defineProperty(event, 'destination', { value: { url: destination, sameDocument: true } });
+        navigation.dispatchEvent(event);
+        window.history.pushState(null, '', destination);
+      },
+    };
+    Object.assign(window, {
+      navigation, AbortController, AbortSignal, Blob, Headers, Response, TextEncoder, TextDecoder,
+      async fetch(request, options) {
+        if (!document.pending) return history.fetch(request, options);
+        document.pending.resolve();
+        return new Promise((_, reject) => {
+          options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+        });
+      },
+      chrome: { runtime: {
+        id: extensionId,
+        onMessage: { addListener(listener) { listeners.push(listener); } },
+        async sendMessage(message) {
+          const response = await (message.target === 'worker'
+            ? api.coordinator.message(message, sender) : offscreen.receive(message, sender));
+          const run = runs.get(message.id);
+          run.replies.push({ kind: message.kind, response });
+          if (message.kind === 'commit' || message.kind === 'failed') run.done.resolve({ kind: message.kind, response });
+          if (message.kind === 'failed') await document.failureReply?.promise;
+          return response;
+        },
+      } },
+    });
+    documents.set(tabId, document);
+    return document;
+  }
+
+  platform.tab = async tabId => ({ url: documents.get(tabId).window.location.href, active: tabId === activeTab });
+  platform.inject = async tabId => {
+    const document = documents.get(tabId);
+    document.window.eval(bundle.text);
+    assert.equal(document.listeners.length, 1);
+    return document.documentId;
+  };
+  platform.tellSource = async (binding, message) => {
+    const document = documents.get(binding.tabId);
+    assert.equal(binding.documentId, document.documentId);
+    if (message.kind === 'start') runs.set(message.id, { done: deferred(), replies: [] });
+    let response;
+    document.listeners[0]({ target: 'source', ...message }, workerSender, value => { response = structuredClone(value); });
+    return response;
+  };
+
+  async function start(tabId = activeTab) {
+    assert.deepEqual(await api.start({ tabId }), { ok: true });
+    assert.equal(memory.job.source.url, documents.get(tabId).window.location.href);
+    assert.equal(memory.job.source.documentId, documents.get(tabId).documentId);
+    return memory.job.id;
+  }
+  async function complete(jobId) {
+    const run = runs.get(jobId);
+    assert.deepEqual(await run.done.promise, { kind: 'commit', response: { ok: true } }, JSON.stringify(run.replies));
+    assert.equal((await api.status()).job.state.stage, 'downloading');
+    memory.item.state = 'complete';
+    await api.coordinator.downloadChanged(memory.item.id);
+    assert.equal((await api.status()).job.state.stage, 'completed');
+  }
+
+  const first = openDocument(activeTab, url);
+  const firstId = await start();
+  await complete(firstId);
+  first.navigate(nextUrl);
+  await api.coordinator.sourceChanged(activeTab, nextUrl);
+  await complete(await start());
+  await complete(await start());
+  assert.ok(first.requests.some(path => path.split('?')[0] === '/backend-api/conversations/other'));
+
+  // Let the source report its own navigation failure, without a tab update settling the job first.
+  first.pending = deferred();
+  const navigatedId = await start();
+  await first.pending.promise;
+  assert.equal((await api.status()).job.state.stage, 'retrieving');
+  first.navigate(url);
+  assert.deepEqual(await runs.get(navigatedId).done.promise, { kind: 'failed', response: { ok: true } });
+  assert.deepEqual((await api.status()).job.state, { stage: 'failed', error: 'changed' });
+
+  first.pending = deferred();
+  const cancelledId = await start();
+  await first.pending.promise;
+  assert.deepEqual(await api.send(first.sender, 'failed', { id: navigatedId, url: nextUrl, error: 'changed' }),
+    { ok: false, error: 'interrupted' });
+  const failureReply = deferred();
+  first.failureReply = failureReply;
+  t.after(() => failureReply.resolve());
+  assert.deepEqual(await api.send(popupSender, 'cancel', { id: cancelledId }), { ok: true });
+  assert.equal((await api.status()).job.state.stage, 'cancelled');
+  assert.deepEqual(await runs.get(cancelledId).done.promise,
+    { kind: 'failed', response: { ok: false, error: 'interrupted' } });
+  first.pending = undefined;
+  const afterCancelId = await start();
+  failureReply.resolve();
+  await complete(afterCancelId);
+
+  activeTab++;
+  const second = openDocument(activeTab, nextUrl);
+  await complete(await start());
+  assert.equal(second.listeners.length, 1);
+  assert.equal(memory.downloaded.length, 5);
+});
+
 test('terminal cleanup does not hold status or the next export in the coordinator queue', async t => {
   for (const stage of ['completed', 'failed', 'cancelled']) {
     await t.test(stage, async () => {
@@ -543,7 +687,7 @@ test('terminal cleanup does not hold status or the next export in the coordinato
         assert.equal(duringCleanup?.job.state.stage, 'formatting');
         closing.resolve();
         assert.deepEqual(await prepare, { ok: true });
-        assert.deepEqual(offscreen.receive({ target: 'file', kind: 'store', id: nextId, blob: freshBlob() }, sender),
+        assert.deepEqual(offscreen.receive({ target: 'file', kind: 'store', id: nextId, url: nextUrl, blob: freshBlob() }, sender),
           { ok: true });
         assert.deepEqual(await next.send(sender, 'commit', { id: nextId }), { ok: true });
         await next.status();

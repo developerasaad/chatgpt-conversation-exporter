@@ -44,7 +44,7 @@ npm run package
 
 Load `dist/` for local testing. Packaging builds and checks the extension ZIP in `release/`. The maintainer uses the manually dispatched **Build and release** workflow and verifies the exact candidate commit before publication.
 
-The maintainer manually verified v1.0.1 in desktop Chrome using real ChatGPT conversations. The v1.0.2 sandbox download path still needs live Chrome verification. ChatGPT can deny access or expire created outputs, and separate file cards or Library-backed outputs can be unavailable. Public image access can also be restricted, and Web exports may use an available rendition or preview when the original is unavailable. Binary transfers use a 120-second inactivity limit and a five-minute overall limit per delivery URL. Each file is capped at 64 MiB, with provisional 256 MiB limits on the combined export and final download.
+The maintainer manually verified v1.0.1 in desktop Chrome using real ChatGPT conversations. Created downloads in v1.0.2 use a native file ID when the saved reply ties it to a visible download link, or a supported sandbox path. Live export verification of these paths is pending. ChatGPT can deny access or expire files, and outputs without a verified reference appear as unavailable. Web exports may use an available rendition or preview. Binary transfers use a 120-second inactivity limit and a five-minute overall limit per delivery URL. Each file is capped at 64 MiB, with provisional 256 MiB limits on the combined export and final download.
 
 ## Licensing and contributions
 

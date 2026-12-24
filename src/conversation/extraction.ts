@@ -171,6 +171,11 @@ function webCandidate(source: unknown, caption: unknown, page: unknown, displaye
 }
 
 interface TextEdit extends SourceSpan { replacement: SourcePart[] }
+type SandboxLink = ReturnType<typeof markdownSource>['sandboxLinks'][number];
+interface MarkdownInput {
+  source: string;
+  parsed: ReturnType<typeof markdownSource>;
+}
 
 function referenceAnchor(reference: Record<string, unknown>, source: string): SourceSpan | undefined {
   const marker = text(reference.matched_text);
@@ -186,6 +191,61 @@ function referenceAnchor(reference: Record<string, unknown>, source: string): So
     }
   }
   return undefined;
+}
+
+function createdLinkReferences(
+  inputs: (MarkdownInput | undefined)[], refs: unknown[], originalText: string[],
+  attachments: unknown, uploadedIds: ReadonlySet<string>,
+): Map<SandboxLink, { id: string; name: string } | null> {
+  const visible = inputs.flatMap(input => input
+    ? input.parsed.sandboxLinks.map(link => ({ source: input.source, link })) : []);
+  const claims = new Map<SandboxLink, { id: string; name: string } | null>();
+  if (!visible.length) return claims;
+  const references = refs.flatMap(raw => {
+    const ref = object(raw);
+    const name = text(ref?.name);
+    const marker = text(ref?.matched_text);
+    return ref && fileId(ref.id) && name && marker && !uploadedIds.has(ref.id) &&
+      !(Array.isArray(attachments) && attachments.some(attachment => object(attachment)?.id === ref.id)) &&
+      typeof ref.library_file_id === 'string' && /^libfile[_-][a-z0-9_-]{8,128}$/i.test(ref.library_file_id)
+      ? [{ ref, id: ref.id, name, marker }] : [];
+  });
+  if (!references.length) return claims;
+  const original = originalText.filter(source => /sandbox:/i.test(source)).flatMap(source =>
+    markdownSource(source).sandboxLinks.map(link => ({ source, link })));
+  for (const { ref, id, name, marker } of references) {
+    function anchored({ source, link }: { source: string; link: SandboxLink }): boolean {
+      const span = referenceAnchor(ref, source);
+      return !!span && (span.start >= link.start && span.end <= link.end ||
+        span.start <= link.start && span.end >= link.end);
+    }
+
+    // A DIL fallback can move a link. Verify its original anchor first, then
+    // carry the reference across to the identical destination in the fallback.
+    const rawMatches = original.filter(anchored);
+    if (rawMatches.length > 1) continue;
+    const rawTarget = rawMatches[0]?.link.url;
+    if (!rawTarget && originalText.some(source => referenceAnchor(ref, source))) continue;
+    const candidates = rawTarget ? visible.filter(({ link }) => link.url === rawTarget) : visible;
+    const placed = candidates.filter(anchored);
+    let matched = placed;
+    if (!matched.length) {
+      if (rawTarget) matched = candidates;
+      else if (!inputs.some(input => input && referenceAnchor(ref, input.source))) {
+        // The server's matched text can identify a unique visible anchor.
+        // The file's name is for display and does not identify a link.
+        matched = candidates.filter(({ source, link }) => source.slice(link.start, link.end) === marker ||
+          (link.label !== undefined && (link.label === marker || '[' + link.label + ']' === marker)));
+      }
+    }
+    const match = matched[0];
+    if (!match || matched.length !== 1) continue;
+    const { link } = match;
+    const previous = claims.get(link);
+    if (previous === undefined) claims.set(link, { id, name });
+    else if (previous?.id !== id) claims.set(link, null);
+  }
+  return claims;
 }
 
 function referencedImages(reference: Record<string, unknown>): FileCandidate[] | undefined {
@@ -231,7 +291,10 @@ function widgetImages(dil: Record<string, unknown> | undefined): Map<string, Fil
   return byQuery;
 }
 
-function visibleText(parts: SourcePart[], metadata: Record<string, unknown> | undefined, messageId: string | undefined): SourcePart[] {
+function visibleText(
+  parts: SourcePart[], metadata: Record<string, unknown> | undefined, messageId: string | undefined, originalText: string[],
+  uploadedIds: ReadonlySet<string>,
+): SourcePart[] {
   const dil = object(metadata?.model_dil_v2);
   const widgets = widgetImages(dil);
   const refs = Array.isArray(metadata?.content_references) ? metadata.content_references : [];
@@ -239,14 +302,19 @@ function visibleText(parts: SourcePart[], metadata: Record<string, unknown> | un
       !parts.some(part => part.type === 'text' && /!\[|\{@body|sandbox:/i.test(part.text))) return parts;
   const inputs = parts.map(part => part.type === 'text'
     ? { source: part.text, parsed: markdownSource(part.text), edits: [] as TextEdit[] } : undefined);
+  const created = createdLinkReferences(inputs, refs, originalText, metadata?.attachments, uploadedIds);
   for (const input of inputs) {
     if (!input) continue;
-    for (const { start, end, url, label, caption } of input.parsed.sandboxLinks) {
+    for (const link of input.parsed.sandboxLinks) {
+      const { start, end, url, label, caption } = link;
+      const native = created.get(link);
       const path = sandboxPath(url);
-      const name = path?.split('/').at(-1);
+      const name = native?.name ?? path?.split('/').at(-1);
+      const locator = native ? { kind: 'native' as const, id: native.id }
+        : path && messageId ? { kind: 'sandbox' as const, messageId, path } : undefined;
       input.edits.push({ start, end, replacement: [{
         type: 'candidate', category: 'created', kind: 'download',
-        ...(path && messageId ? { locator: { kind: 'sandbox', messageId, path } } : {}),
+        ...(locator ? { locator } : {}),
         ...(name ? { name } : {}), ...(label ? { label } : {}), ...(caption ? { caption } : {}),
       }] });
     }
@@ -399,7 +467,7 @@ function visibleText(parts: SourcePart[], metadata: Record<string, unknown> | un
 
 function eligible(
   message: Record<string, unknown>, previous: Record<string, unknown> | undefined,
-  needsFinal: Set<Message<SourcePart>>, shadows: Map<Message<SourcePart>, string>,
+  needsFinal: Set<Message<SourcePart>>, shadows: Map<Message<SourcePart>, string>, uploadedIds: ReadonlySet<string>,
 ): Message<SourcePart> | undefined {
   const role = object(message.author)?.role;
   if (role === 'system' || role === 'developer' || role === 'function') return;
@@ -427,6 +495,7 @@ function eligible(
   if (type && internalTypes.has(type)) return;
   if (!content || !type) throw new ExportError('schema');
   const parts: SourcePart[] = [];
+  let originalText: string[] = [];
   if (role === 'user' && (type === 'image_asset_pointer' || type === 'file_asset_pointer')) {
     parts.push(attachmentPointer(content));
   } else if (type === 'image_asset_pointer') {
@@ -438,8 +507,11 @@ function eligible(
     if (!Array.isArray(content.parts)) throw new ExportError('schema');
     const dil = role === 'assistant' ? object(metadata?.model_dil_v2) : undefined;
     const fallback = type === 'text' && object(dil?.appData) ? text(dil?.fallbackMarkdown) : undefined;
-    const sourceParts = fallback?.trim() && content.parts.every(part => typeof part === 'string')
-      ? [fallback] : content.parts;
+    let sourceParts = content.parts;
+    if (fallback?.trim() && content.parts.every(part => typeof part === 'string')) {
+      originalText = content.parts;
+      sourceParts = [fallback];
+    }
     for (const raw of sourceParts) {
       if (typeof raw === 'string') {
         parts.push({ type: 'text', text: raw });
@@ -474,7 +546,7 @@ function eligible(
   }
 
   if (role === 'user' && metadata?.attachments != null) addAttachments(parts, metadata.attachments);
-  const visible = role === 'assistant' ? visibleText(parts, metadata, text(message.id)) : parts;
+  const visible = role === 'assistant' ? visibleText(parts, metadata, text(message.id), originalText, uploadedIds) : parts;
   return visible.some(part => part.type !== 'text' || part.text.trim()) ? { role, parts: visible } : undefined;
 }
 
@@ -491,6 +563,7 @@ export async function normalize(
   const shadowFiles = new Map<string, Set<string>>();
   let previous: Record<string, unknown> | undefined;
   const visibleIds = new Set<string>();
+  const uploadedIds = new Set<string>();
   function finishExchange() {
     if (current) {
       const projectedIds = new Set<string>();
@@ -552,10 +625,14 @@ export async function normalize(
         }
         shadowFiles.set(toolName, files);
       }
-      const normalized = eligible(message, previous, needsFinal, shadows);
+      const normalized = eligible(message, previous, needsFinal, shadows, uploadedIds);
       previous = message;
       if (!normalized) continue;
       if (normalized.role === 'user') {
+        for (const part of normalized.parts) {
+          const id = part.type === 'candidate' ? nativeCandidateId(part) : undefined;
+          if (id) uploadedIds.add(id);
+        }
         finishExchange();
         current = { user: normalized, assistants: [] };
         exchanges.push(current);

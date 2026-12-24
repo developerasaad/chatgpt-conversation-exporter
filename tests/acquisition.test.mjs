@@ -287,10 +287,12 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const opened = deferred();
   let lookups = 0;
+  const candidate = { locator: { kind: 'native', id: assetId }, category: 'created', kind: 'image' };
   const { source, updates } = binarySource({
     fetch: async (url, request) => {
       if (url.pathname === '/backend-api/files/download/' + assetId) {
         lookups++;
+        assert.deepEqual([...url.searchParams], [['conversation_id', chat.id], ['inline', 'false']]);
         return json({ status: 'success', download_url:
           'https://chatgpt.com/backend-api/estuary/content?id=' + assetId + '&sig=fixture' });
       }
@@ -300,7 +302,7 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
       return stream.response;
     },
   });
-  const result = source.nativeFile({ locator: { kind: 'native', id: assetId }, kind: 'image' }, () => {});
+  const result = source.nativeFile(candidate, () => {});
   const body = await opened.promise;
   await drainIO();
   for (const bytes of [png.subarray(0, 20), png.subarray(20, 40), png.subarray(40)]) {
@@ -321,7 +323,7 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
       return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     },
   });
-  const outcome = assert.rejects(lookup.source.nativeFile({ locator: { kind: 'native', id: assetId }, kind: 'image' }, () => {}), kind('timeout'));
+  const outcome = assert.rejects(lookup.source.nativeFile(candidate, () => {}), kind('timeout'));
   for (let attempt = 0; attempt < 3; attempt++) {
     t.mock.timers.tick(5);
     await drainIO();

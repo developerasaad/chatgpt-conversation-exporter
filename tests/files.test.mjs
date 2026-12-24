@@ -713,6 +713,133 @@ test('Created links keep inline positions, owners and file names', async () => {
   assert.doesNotMatch(text, /\[report\]:|Input\.pdf|sandbox:\/mnt\/data\/(?:draft|tool)\.txt/);
 });
 
+function createdFileReference(id, label, name = label) {
+  // The observed assistant content_reference had a native id, a library id,
+  // a name and matched_text. Fixture identifiers and anchor text are local.
+  return { id, library_file_id: 'libfile_fixture' + id.slice(5), matched_text: label, name };
+}
+
+test('saved Created references use the scoped native download and keep same-named revisions separate', async () => {
+  const first = 'file_createdfirst';
+  const second = 'file_createdsecond';
+  const bad = 'file_createdbad01';
+  const nativePath = id => '/backend-api/files/download/' + id;
+  const label = 'sample.txt';
+  const link = '[' + label + '](sandbox:/fixture/workspace/job/history/output/sample.txt)';
+  const original = new TextEncoder().encode('First created response.\r\n');
+  const revised = new TextEncoder().encode('Second created response.\n');
+  const uploaded = new TextEncoder().encode('Uploaded file with the same filename.');
+  const selected = { ...options, range: { kind: 'all' }, format: 'json' };
+  const records = [
+    record('u', 'user', 'Create a file', { metadata: { attachments: [
+      { id: assetId, name: label, size: uploaded.length },
+    ] } }),
+    record('a1', 'assistant', 'Download ' + link, { metadata: {
+      content_references: [createdFileReference(first, label)],
+    } }),
+    record('edit', 'user', 'Revise it'),
+    record('a2', 'assistant', 'Here is ' + link, { metadata: {
+      content_references: [createdFileReference(second, label)],
+    } }),
+    record('a3', 'assistant', '[Failed file](sandbox:/fixture/workspace/job/history/output/bad.txt)', { metadata: {
+      content_references: [createdFileReference(bad, 'Failed file', 'bad.txt')],
+    } }),
+  ];
+  const { promise, calls } = run((url, request) => {
+    if (url.pathname === firstAsset) {
+      assert.deepEqual([...url.searchParams], [['conversation_id', chat.id], ['inline', 'false']]);
+      return fixtureMetadata(assetId);
+    }
+    if ([nativePath(first), nativePath(second), nativePath(bad)].includes(url.pathname)) {
+      assert.deepEqual([...url.searchParams], [
+        ['check_context_scopes_for_conversation_id', chat.id], ['download_intent', 'false'],
+      ]);
+      assert.equal(request.headers.get('Accept'), 'application/json');
+      const id = url.pathname.split('/').at(-1);
+      if (id === bad) return fixtureMetadata(second);
+      return json({
+        status: 'success', download_url: fixtureSigned(id), file_name: label,
+        file_size_bytes: id === first ? original.length : revised.length, mime_type: null, metadata: null,
+      });
+    }
+    assert.equal(url.pathname, estuary);
+    const id = url.searchParams.get('id');
+    assert.notEqual(id, bad);
+    assert.equal(request.headers.get('Accept'), '*/*');
+    return new Response(id === first ? original : id === second ? revised : uploaded, {
+      headers: { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="sample.txt"' },
+    });
+  }, selected, records);
+  const { blob, info } = await promise;
+  assert.equal(info.files, 3);
+  assert.deepEqual(info.warnings, { ...noWarnings, missing: 1 });
+  assert.doesNotMatch(calls.join('\n'), /\/interpreter\/download|\/simple|libfile_/);
+  assert.equal(calls.filter(path => path.startsWith(estuary + '?')).length, 3);
+  const archive = unzipSync(new Uint8Array(await blob.arrayBuffer()));
+  assert.deepEqual(Object.keys(archive), ['Example title.json', 'files/attachments/sample.txt',
+    'files/created/sample.txt', 'files/created/sample (2).txt']);
+  assert.deepEqual(archive['files/attachments/sample.txt'], uploaded);
+  assert.deepEqual(archive['files/created/sample.txt'], original);
+  assert.deepEqual(archive['files/created/sample (2).txt'], revised);
+  const transcript = new TextDecoder().decode(archive['Example title.json']);
+  const { exchanges } = JSON.parse(transcript);
+  assert.equal(exchanges[0].assistants[0].parts[1].path, 'files/created/sample.txt');
+  assert.equal(exchanges[1].assistants[0].parts[1].path, 'files/created/sample (2).txt');
+  assert.equal(exchanges[1].assistants[1].parts[0].reason, 'unavailable');
+  assert.doesNotMatch(transcript, /file_created|libfile_|sandbox:/);
+
+  const disabled = run(url => {
+    if (url.pathname === firstAsset) return fixtureMetadata(assetId);
+    assert.equal(url.pathname, estuary);
+    assert.equal(url.searchParams.get('id'), assetId);
+    return new Response(uploaded);
+  }, { ...selected, files: { ...selected.files, created: false } }, records);
+  const result = await disabled.promise;
+  assert.equal(result.info.files, 1);
+  assert.equal(result.info.warnings.missing, 0);
+  assert.doesNotMatch(disabled.calls.join('\n'), /file_created|check_context_scopes_for_conversation_id/);
+});
+
+test('Created reference anchors disambiguate equal labels across stored text and the visible fallback', async () => {
+  const { normalize } = await import('../src/conversation/extraction.ts');
+  const label = 'sample.txt';
+  const first = '[' + label + '](sandbox:/fixture/one/sample.txt)';
+  const second = '[' + label + '](sandbox:/fixture/two/sample.txt)';
+  const raw = 'Original prose before the links. ' + first + ' and ' + second;
+  const fallback = second + ' is newer than ' + first;
+  const ids = ['file_createdone', 'file_createdtwo'];
+  const content_references = [first, second].map((link, index) => {
+    const start = raw.indexOf(link) + 1;
+    return { ...createdFileReference(ids[index], label), start_idx: start, end_idx: start + label.length };
+  });
+  const normalizeReply = async (content, metadata, previous = []) => {
+    const result = await normalize({ title: 'Anchors', chunks: [[
+      ...previous, record('assistant', 'assistant', content, { metadata }),
+    ]] }, signal());
+    return result.exchanges.at(-1).assistants[0].parts.filter(part => part.type === 'candidate');
+  };
+  const positioned = await normalizeReply(raw, { content_references,
+    model_dil_v2: { appData: {}, fallbackMarkdown: fallback },
+  });
+  assert.deepEqual(positioned.map(part => part.locator?.id), [ids[1], ids[0]]);
+  assert.deepEqual(positioned.map(part => part.label), [label, label]);
+
+  const ambiguous = await normalizeReply(first + ' and ' + second, {
+    content_references: ids.map(id => createdFileReference(id, label)),
+  });
+  assert.deepEqual(ambiguous.map(part => part.locator), [undefined, undefined]);
+
+  const unrelated = await normalizeReply(first, { content_references: [
+    createdFileReference(ids[0], 'Another visible label', label),
+  ] });
+  assert.equal(unrelated[0].locator, undefined);
+
+  const input = await normalizeReply(first, { content_references: [createdFileReference(ids[0], label)] }, [
+    record('u', 'user', 'Open this', { metadata: { attachments: [{ id: ids[0], name: label }] } }),
+  ]);
+  assert.equal(input[0].locator, undefined);
+});
+
 test('Created historical files keep original bytes and labels in all four formats', async () => {
   const path = '/mnt/data/results/Résumé (final) #100%.txt';
   const href = 'sandbox:/mnt/data/results/R%C3%A9sum%C3%A9%20%28final%29%20%23100%25.txt';

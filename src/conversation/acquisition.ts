@@ -413,25 +413,35 @@ export function createAcquisition(context: Context) {
   }
 
   async function nativeFile(
-    candidate: Pick<FileCandidate, 'locator' | 'kind' | 'size' | 'mediaType'>,
+    candidate: Pick<FileCandidate, 'locator' | 'category' | 'kind' | 'size' | 'mediaType'>,
     trackSize: (bytes: number) => void, requestSignal = signal,
-  ): Promise<Blob> {
+  ): Promise<Blob | { blob: Blob; name: string }> {
     const { locator, kind, size, mediaType: declared } = candidate;
     const id = locator?.kind === 'native' ? locator.id : undefined;
     if (!fileId(id)) throw new ExportError('unavailable');
     requestSignal.throwIfAborted();
     if (size !== undefined && size > individualFileLimit) throw new ExportError('oversized');
-    const params = new URLSearchParams({ conversation_id: chat.id, inline: 'false' });
+    const createdDownload = candidate.category === 'created' && kind === 'download';
+    // Created file cards use this conversation scope for metadata resolution.
+    const params = new URLSearchParams(createdDownload
+      ? { check_context_scopes_for_conversation_id: chat.id, download_intent: 'false' }
+      : { conversation_id: chat.id, inline: 'false' });
     const metadata = await get('/backend-api/files/download/' + encodeURIComponent(id) + '?' + params,
       'fileMetadata', requestSignal);
     const location = estuaryLocation(metadata, id);
     const deliveredSize = whole(metadata.file_size_bytes) ? metadata.file_size_bytes : undefined;
     if (deliveredSize !== undefined && deliveredSize > individualFileLimit) throw new ExportError('oversized');
     if (size !== undefined && deliveredSize !== undefined && size !== deliveredSize) throw new ExportError('unavailable');
-    return authenticated(location.href, 'fileBytes', (response, onProgress) =>
-      readBinary(response, onProgress, trackSize, {
-        general: kind === 'download', expectedSize: deliveredSize ?? size, declared,
-      }), requestSignal);
+    return authenticated(location.href, 'fileBytes', async (response, onProgress) => {
+      const blob = await readBinary(response, onProgress, trackSize, {
+        general: kind === 'download', expectedSize: deliveredSize ?? size,
+        declared: createdDownload ? mediaType(metadata.mime_type) ?? declared : declared,
+      });
+      const name = createdDownload
+        ? text(metadata.file_name)?.trim() || dispositionFilename(response.headers.get('Content-Disposition'))
+        : undefined;
+      return name ? { blob, name } : blob;
+    }, requestSignal);
   }
 
   async function sandboxFile(

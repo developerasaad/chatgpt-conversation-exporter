@@ -5,5 +5,3 @@ release/
 coverage/
 *.log
 .env*
-
-/package-lock.json

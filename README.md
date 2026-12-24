@@ -7,7 +7,7 @@ Requires desktop Chrome 148 or newer.
 ## Install in desktop Chrome
 
 1. Use desktop Chrome 148 or newer. The extension uses Chrome's structured-clone messaging for the completed file. [Chrome platform documentation](https://developer.chrome.com/blog/structured-clone-messaging)
-2. Use the generated `dist/` directory, or extract `release/chatgpt-conversation-exporter-1.0.0.zip` to a folder of your choice.
+2. Download the extension ZIP from the [latest GitHub release](https://github.com/developerasaad/chatgpt-conversation-exporter/releases/latest) and extract it to a folder of your choice. If building from source, use the generated `dist/` directory instead.
 3. Open `chrome://extensions`, turn on **Developer mode**, and select **Load unpacked**.
 4. Choose the folder that directly contains `manifest.json`. Open a saved chat at `chatgpt.com` and select **Chat Exporter** from Chrome's extensions menu.
 

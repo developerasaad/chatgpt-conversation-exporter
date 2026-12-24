@@ -41,7 +41,7 @@ npm run package
 
 Load `dist/` for local testing. Packaging builds and checks the extension ZIP in `release/`. The maintainer uses the manually dispatched **Build and release** workflow and verifies the exact candidate commit before publication.
 
-The maintainer manually verified the file-export build in desktop Chrome with real ChatGPT conversations. The new copy button has automated coverage and still needs manual Chrome verification. Attachment availability depends on ChatGPT's delivery and account access. Public image access can also be restricted. Each file is capped at 64 MiB, with provisional 256 MiB limits on the combined export and final download.
+The maintainer manually verified the file-export build in desktop Chrome with real ChatGPT conversations. Automated tests cover the copy button. Attachment availability depends on ChatGPT's delivery and account access. Public image access can also be restricted. Each file is capped at 64 MiB, with provisional 256 MiB limits on the combined export and final download.
 
 ## Licensing and contributions
 

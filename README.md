@@ -2,7 +2,7 @@
 
 Export the active branch of the saved ChatGPT conversation open in your Chrome tab. The extension retrieves structured history before selecting the requested range.
 
-This build is for V1 manual verification. Desktop Chrome 148 or newer is the target.
+Requires desktop Chrome 148 or newer.
 
 ## Install in desktop Chrome
 
@@ -94,7 +94,7 @@ The Node tests cover structured retrieval and fallback, active branches, ranges,
 
 1. When a version changes, commit the same three-component version in `src/manifest.json`, `package.json`, and both root version declarations in `package-lock.json`.
 2. On GitHub, open **Actions → Build and release → Run workflow**. Select `main` and leave **Publish release** unchecked. Download the successful run's artifact and record the full candidate SHA from the run summary.
-3. Open the Actions artifact to get the extension ZIP. Extract it, load the folder containing `manifest.json`, and perform the Chrome checks below on that candidate.
+3. Open the Actions artifact to get the extension ZIP. Extract it, load the folder containing `manifest.json`, and verify that candidate in Chrome using the manual verification checklist in [Plan.txt](Plan.txt).
 4. After the first-party terms are adopted and the exact commit passes manual verification, the maintainer can run the workflow from `main` again with **Publish release** checked and the verified full SHA entered. If `main` advanced, build and verify the new candidate before publishing.
 
 Publication uses the ZIP validated in that run and creates a release titled `ChatGPT Conversation Exporter v<version>`. An existing remote tag or release, including a draft, blocks publication. Choose a new version for a new release. If an interrupted run left a tag or draft, the owner should inspect it before deciding how to proceed.
@@ -107,18 +107,9 @@ Contributions require the owner's authorization and affirmative acceptance of th
 
 The one-time migration added the adopted license and copyright notices retrospectively to eligible historical revisions, which changed their commit IDs. Older clones retain their original history. The effective date and all previously granted rights still apply.
 
-## Manual verification status
+## Browser verification
 
-The maintainer confirmed the earlier popup sizing and reported that image exports finished after reloading the earlier build. The current candidate still requires manual verification in desktop Chrome 148 or newer.
-
-- [ ] Load the unpacked extension. Check a saved chat, a temporary chat, a signed-out session, and an unrelated page.
-- [ ] Export a short chat and a long paginated chat. Compare chronological text and eligible message boundaries with the reference exporter. Confirm edited and regenerated branches, unanswered messages, and all range settings.
-- [ ] Open all four formats. Check code, tables, equations, links, Unicode, and RTL text.
-- [ ] Export uploaded, generated or edited, and referenced inline, stock and gallery images from saved chats. Try each category on its own, mixed categories, all on and all off. Check preference migration, image-only messages, historical and mixed-category images, relative paths, omitted occurrences, captions, byte fidelity and preview warnings. Cover cross-origin blocks, retry/cancellation during image transfer and all-missing direct downloads.
-- [ ] Confirm actual download completion, popup reopen, single-job behavior, worker suspension and recovery, and the state after a Chrome restart.
-- [ ] Exercise navigation, reload and source closure before handoff. Cancel during retrieval, image collection, packaging and download. Verify completion and cancellation races against Chrome's Downloads page.
-- [ ] Check the 328 × 388 popup, header and action alignment through loading, configuration, progress, cancellation, warnings, error and completion. Reopen during a job and check for a configuration flash. Check that the custom range and all image controls fit without scrolling at normal size. Verify focus, keyboard access and exceptional scrolling in a constrained viewport or with a long filename.
-- [ ] Measure responsiveness, download size, and practical memory limits with representative long conversations and multi-image ZIPs.
+The extension has been tested by the maintainer in desktop Chrome using real ChatGPT conversations. Future release candidates are subject to the manual verification process in [Plan.txt](Plan.txt).
 
 ## Platform references
 

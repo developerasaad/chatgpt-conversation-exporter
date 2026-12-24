@@ -58,7 +58,6 @@ if (import.meta.main) {
     format: 'iife',
     platform: 'browser',
     target: 'chrome148',
-    loader: { '.txt': 'text' },
     minify: true,
     legalComments: 'eof',
     metafile: true,

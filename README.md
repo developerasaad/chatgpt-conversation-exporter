@@ -23,7 +23,7 @@ Use desktop Chrome 148 or newer.
 
 ## Continue in a fresh session
 
-Export the conversation and attach the transcript to a new AI session. Select **Copy restoration prompt** after the download finishes, paste it into the new session, and submit it with the attachment. For builds without the copy button, use [Context-Restoration.txt](Context-Restoration.txt).
+Export the conversation and attach the transcript to a new AI session. Select **Copy restoration prompt** after the download finishes, paste it into the new session, and submit it with the attachment.
 
 For a ZIP export, extract the archive if the AI platform cannot read it directly. Attach the transcript and relevant accompanying files. Keep the extracted folders together when opening the transcript so its relative file links resolve.
 

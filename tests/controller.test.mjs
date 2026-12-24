@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { createCoordinator } from '../src/background/controller.ts';
 import { createFileHost } from '../src/offscreen/file-host.ts';
@@ -454,10 +455,9 @@ test('popup restores a running job and renders final stages, outcomes and repeat
   const { fileURLToPath } = await import('node:url');
   const { outputFiles: [bundle] } = await build({
     entryPoints: [fileURLToPath(new URL('../src/popup/popup.ts', import.meta.url))],
-    bundle: true, write: false, platform: 'browser', format: 'iife', loader: { '.txt': 'text' },
+    bundle: true, write: false, platform: 'browser', format: 'iife',
   });
   const html = await readFile(new URL('../src/popup/index.html', import.meta.url), 'utf8');
-  const prompt = await readFile(new URL('../Context-Restoration.txt', import.meta.url), 'utf8');
   const dom = new JSDOM(html, { runScripts: 'outside-only' });
   try {
     const wait = () => new Promise(resolve => setImmediate(resolve));
@@ -590,11 +590,17 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     assert.equal(action.textContent, 'Done');
     assert.equal(copyPrompt.closest('[hidden]'), null);
     assert.equal(copyPrompt.textContent, copyLabel);
-    assert.ok(!content.textContent.includes(prompt.trim()));
+    const successText = content.textContent;
     copyPrompt.click();
     assert.notEqual(copyPrompt.textContent, 'Copied');
     await wait();
-    assert.deepEqual(copied, [prompt]);
+    assert.equal(copied.length, 1);
+    const [prompt] = copied;
+    // Pin the original UTF-8 bytes, including the trailing newline.
+    assert.equal(createHash('sha256').update(prompt).digest('hex'),
+      '43fed10f4d21a212fa7928b7cb040e5a29db447aada99141b307e6842b9fd4b0');
+    assert.ok(!successText.includes(prompt.trim()));
+    assert.ok(!content.textContent.includes(prompt.trim()));
     assert.equal(copyPrompt.textContent, 'Copied');
     assert.equal(element('action'), action);
     assert.equal(action.textContent, 'Done');

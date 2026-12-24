@@ -101,9 +101,11 @@ Publication uses the ZIP validated in that run and creates a release titled `Cha
 
 ## License and contributions
 
-The repository is public and source-available. The proposed first-party [license](LICENSE) provides free use of official unmodified builds, including for commercial work. The license, [CLA](CLA.md), and [contribution procedure](CONTRIBUTING.md) are drafts pending owner approval and legal review. Approval and the effective date are required before official publication. The proposed terms exclude exported content and preserve third-party licenses, GitHub platform rights, and prior valid grants. [GitHub Terms of Service](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#d-user-generated-content)
+The repository is public and source-available. Asaad Khan adopted the first-party license on December 24, 2026. It permits free use of official unmodified builds, including for commercial work. The terms exclude exported content and preserve third-party licenses, GitHub platform rights, and prior valid grants. [License](LICENSE) · [GitHub Terms of Service](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#d-user-generated-content)
 
-The planned licensing migration adds retrospective notices to eligible historical revisions and changes commit IDs. Existing rights remain in force. The effective date and migration status will be recorded here after approval and verification.
+Contributions require the owner's authorization and affirmative acceptance of the contributor agreement. [CLA](CLA.md) · [Contribution procedure](CONTRIBUTING.md)
+
+The one-time migration added the adopted license and copyright notices retrospectively to eligible historical revisions, which changed their commit IDs. Older clones retain their original history. The effective date and all previously granted rights still apply.
 
 ## Manual verification status
 

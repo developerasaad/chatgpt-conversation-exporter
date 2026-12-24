@@ -1,12 +1,12 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate';
-import { createAcquisition } from './acquisition.ts';
-import { countMessages, normalize, select } from './conversation.ts';
+import { createAcquisition } from '../conversation/acquisition.ts';
+import { countMessages, normalize, select } from '../conversation/extraction.ts';
 import { formatDocument } from './formats.ts';
 import { collectImages, imagePath, type SavedImage } from './images.ts';
-import { ExportError, fileLimit, filename, safeFilename, yieldToBrowser, type Options } from './model.ts';
-import type { FileInfo, Progress } from './protocol.ts';
+import { ExportError, fileLimit, filename, safeFilename, yieldToBrowser, type Options } from '../shared/model.ts';
+import type { FileInfo, Progress } from '../shared/protocol.ts';
 
 export async function packageFile(
   document: Blob, documentName: string, files: SavedImage[], signal: AbortSignal,
@@ -95,7 +95,7 @@ export async function exportConversation(context: ExportContext): Promise<{ blob
   const conversation = select(await normalize(history, signal), options.range);
   history.chunks.length = 0;
   source.check();
-  const result = await collectImages(conversation, options.images, source.image, source.check, signal,
+  const result = await collectImages(conversation, options.images, source.image, source.publicImage, source.check, signal,
     (done, total) => update({ stage: 'images', done, total }));
   update({ stage: 'formatting' });
   const document = await formatDocument(result.conversation, options.format, signal, context.htmlWindow);

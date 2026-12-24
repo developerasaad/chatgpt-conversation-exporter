@@ -60,15 +60,26 @@ export function savedChat(value: unknown): Chat | undefined {
 }
 
 export type Role = 'user' | 'assistant';
-export interface TextPart { type: 'text'; text: string }
-export interface Marker {
+interface PartPlacement { join?: true }
+export interface TextPart extends PartPlacement { type: 'text'; text: string; literal?: true }
+export interface Marker extends PartPlacement {
   type: 'marker';
   reason: 'omitted' | 'unavailable' | 'unsupported';
   description?: string;
 }
-export interface ImageReference { type: 'image'; path: string }
+export interface ImageReference extends PartPlacement { type: 'image'; path: string }
 export type Part = TextPart | Marker | ImageReference;
-export interface Asset { type: 'asset'; id?: string; boundary?: true }
+export interface Asset extends PartPlacement {
+  type: 'asset';
+  category: 'uploaded' | 'generated' | 'referenced';
+  id?: string;
+  url?: string;
+  rendition?: string;
+  preview?: string;
+  boundary?: true;
+  caption?: string;
+  provenance?: string;
+}
 export type SourcePart = TextPart | Marker | Asset;
 
 export interface Message<P = Part> { role: Role; parts: P[] }

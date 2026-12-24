@@ -2,16 +2,16 @@
 // Licensed under the project's source-available license. See LICENSE.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createCoordinator } from '../src/controller.ts';
-import { createFileHost } from '../src/file-host.ts';
-import { defaults } from '../src/model.ts';
+import { createCoordinator } from '../src/background/controller.ts';
+import { createFileHost } from '../src/offscreen/file-host.ts';
+import { defaults } from '../src/shared/model.ts';
 import { deferred, url } from './fixtures.mjs';
 
 const extensionId = 'test-extension';
-const popupUrl = 'chrome-extension://' + extensionId + '/popup.html';
+const popupUrl = 'chrome-extension://' + extensionId + '/popup/index.html';
 const objectUrl = 'blob:chrome-extension://' + extensionId + '/file-id';
 const popupSender = { id: extensionId, url: popupUrl };
-const workerSender = { id: extensionId, url: 'chrome-extension://' + extensionId + '/background.js' };
+const workerSender = { id: extensionId, url: 'chrome-extension://' + extensionId + '/background/service-worker.js' };
 const source = { tabId: 5, url, documentId: 'source-document' };
 const sourceSender = {
   id: extensionId, url, tab: { id: source.tabId }, frameId: 0, documentId: source.documentId,
@@ -380,5 +380,78 @@ test('browser rejection and interruption fail the job and clean up resources', a
       assert.deepEqual((await api.status()).job.state, { stage: 'failed', error: 'download' });
       assert.deepEqual(memory.revoked, [objectUrl]);
     });
+  }
+});
+
+test('popup restores a running job before showing configuration and keeps the same action through completion', async () => {
+  const { build } = await import('esbuild');
+  const { readFile } = await import('node:fs/promises');
+  const { JSDOM } = await import('jsdom');
+  const { fileURLToPath } = await import('node:url');
+  const { outputFiles: [bundle] } = await build({
+    entryPoints: [fileURLToPath(new URL('../src/popup/popup.ts', import.meta.url))],
+    bundle: true, write: false, platform: 'browser', format: 'iife',
+  });
+  const html = await readFile(new URL('../src/popup/index.html', import.meta.url), 'utf8');
+  const dom = new JSDOM(html, { runScripts: 'outside-only' });
+  try {
+    const wait = () => new Promise(resolve => setImmediate(resolve));
+    const initial = deferred();
+    const requests = [];
+    let onChange;
+    let stored = { id, source, state: { stage: 'images', done: 2, total: 5 } };
+    dom.window.chrome = {
+      storage: {
+        local: { get: async () => ({ exportPreferences: {
+          ...defaults, range: { kind: 'custom', count: '7' },
+        } }) },
+        session: {
+          onChanged: { addListener(callback) { onChange = callback; } },
+          get: async () => ({ exportJob: stored }),
+        },
+      },
+      tabs: { query: async () => [{ id: 5, url }], onUpdated: { addListener() {} } },
+      runtime: { async sendMessage(message) {
+        requests.push(message.kind);
+        if (message.kind === 'status') await initial.promise;
+        if (message.kind === 'dismiss') {
+          stored = undefined;
+          onChange({ exportJob: {} });
+        }
+        return { ok: true };
+      } },
+    };
+    dom.window.eval(bundle.text);
+    const element = id => dom.window.document.getElementById(id);
+    const action = element('action');
+    assert.equal(element('configuration').hidden, true);
+    assert.equal(element('loading').hidden, false);
+    initial.resolve();
+    await wait();
+    assert.equal(element('configuration').hidden, true);
+    assert.equal(element('loading').hidden, true);
+    assert.equal(action.textContent, 'Cancel');
+    assert.equal(element('progress').value, 2);
+    action.focus();
+
+    stored = { ...stored, state: { stage: 'images', done: 3, total: 5 } };
+    onChange({ exportJob: {} });
+    await wait();
+    assert.equal(element('progress').value, 3);
+    assert.equal(dom.window.document.activeElement, action);
+    stored = { ...stored, state: { stage: 'completed' }, file };
+    onChange({ exportJob: {} });
+    await wait();
+    assert.equal(element('action'), action);
+    assert.equal(action.textContent, 'Done');
+    action.click();
+    await wait();
+    assert.deepEqual(requests, ['status', 'dismiss']);
+    assert.equal(element('configuration').hidden, false);
+    assert.equal(element('custom').value, '7');
+    assert.equal(element('custom').hidden, false);
+    assert.equal(action.textContent, 'Export conversation');
+  } finally {
+    dom.window.close();
   }
 });

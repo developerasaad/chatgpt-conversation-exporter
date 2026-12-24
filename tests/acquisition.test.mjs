@@ -2,10 +2,10 @@
 // Licensed under the project's source-available license. See LICENSE.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createAcquisition } from '../src/acquisition.ts';
-import { normalize, select } from '../src/conversation.ts';
-import { exportConversation } from '../src/export.ts';
-import { defaults } from '../src/model.ts';
+import { createAcquisition } from '../src/conversation/acquisition.ts';
+import { normalize, select } from '../src/conversation/extraction.ts';
+import { exportConversation } from '../src/export/pipeline.ts';
+import { defaults } from '../src/shared/model.ts';
 import {
   chat, deferred, json, legacy, page, record, root, session, signal, simulated, status,
 } from './fixtures.mjs';

@@ -16,12 +16,34 @@ Licensed under the project's source-available license. See LICENSE.
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; width: 328px; }
-main { padding: 20px; }
-h1 { display: flex; align-items: center; gap: 8px; margin: 0 0 20px; font-size: 18px; font-weight: 650; }
+body { margin: 0; width: 328px; max-width: 100vw; }
+main {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 20px;
+  height: 388px;
+  max-height: 100dvh;
+  padding: 20px;
+}
+.state-content {
+  min-width: 0;
+  overflow: hidden auto;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: 4px;
+  margin: -4px;
+}
+footer { display: grid; gap: 8px; grid-template-rows: 42px 18px; }
+#loading { color: var(--secondary); font-size: 13px; }
+@media (max-height: 250px) {
+  main { padding-block: 12px; gap: 10px; }
+}
+h1 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 18px; font-weight: 650; }
 h2 { margin: 0; font-size: 15px; font-weight: 650; }
 p { margin: 0; }
-form, section { display: grid; gap: 20px; }
+form, section { display: grid; gap: 20px; align-content: start; }
 fieldset { border: 0; margin: 0; min-width: 0; padding: 0; }
 legend, .field > label { font-size: 13px; font-weight: 600; padding: 0; margin-bottom: 7px; }
 .formats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
@@ -38,15 +60,17 @@ legend, .field > label { font-size: 13px; font-weight: 600; padding: 0; margin-b
   outline-offset: 2px;
 }
 .field { display: grid; }
+.range-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 select, #custom {
   width: 100%; min-height: 38px; border: 1px solid var(--border); border-radius: 8px;
   color: inherit; background: #fff; padding: 0 10px; font: inherit;
 }
-select { cursor: pointer; }
+select { cursor: pointer; min-width: 0; }
+#custom { width: 72px; padding-inline: 8px; }
+#form-error { margin-top: -12px; }
 #custom[aria-invalid="true"] { border-color: var(--error); }
 .checkbox { display: flex; align-items: center; gap: 8px; min-height: 24px; cursor: pointer; }
 .checkbox input { width: 16px; height: 16px; accent-color: #18181b; margin: 0; cursor: pointer; }
-.actions { display: grid; gap: 8px; }
 button {
   width: 100%; min-height: 42px; padding: 8px 12px; border: 1px solid transparent; border-radius: 8px;
   background: #18181b; color: #fff; font: inherit; font-weight: 600; cursor: pointer;
@@ -57,9 +81,9 @@ button.secondary { background: #fff; color: #18181b; border-color: var(--border)
 button.secondary:hover:not(:disabled) { background: var(--surface); }
 button:disabled { background: var(--surface); color: #71717a; cursor: default; }
 .hint { text-align: center; }
-.hint, .error, #job-detail, #file-counts, #warnings { font-size: 12px; }
-.hint, #job-detail, #file-counts { color: var(--secondary); }
-#job-detail { margin-top: 5px; }
+.hint, .error, #job-detail, #retry-detail, #file-counts, #warnings { font-size: 12px; }
+.hint, #job-detail, #retry-detail, #file-counts { color: var(--secondary); }
+#job-detail { margin-top: 5px; min-height: 2.9em; }
 .error, [data-tone="failed"] h2 { color: var(--error); }
 [data-tone="completed"] h2 { color: var(--success); }
 [data-tone="warnings"] h2, #warnings { color: var(--warning); }

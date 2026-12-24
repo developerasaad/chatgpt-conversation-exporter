@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
-import { fileLimit, object, whole } from './model.ts';
-import { boundSource, fromCoordinator, jobId, sameSource, type BoundSource } from './protocol.ts';
+import { fileLimit, object, whole } from '../shared/model.ts';
+import { boundSource, fromCoordinator, jobId, sameSource, type BoundSource } from '../shared/protocol.ts';
 
 interface Transfer {
   id: string;

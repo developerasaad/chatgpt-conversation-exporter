@@ -3,9 +3,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { unzipSync } from 'fflate';
-import { collectImages } from '../src/images.ts';
-import { exportConversation, packageFile } from '../src/export.ts';
-import { defaults, fileLimit } from '../src/model.ts';
+import { collectImages } from '../src/export/images.ts';
+import { exportConversation, packageFile } from '../src/export/pipeline.ts';
+import { defaults, fileLimit } from '../src/shared/model.ts';
 import {
   assetId, chat, deferred, gif, image, json, multimodal, page, png, record, root, secondAssetId,
   signal, simulated, status,
@@ -65,14 +65,16 @@ test('production pipeline resolves only selected uploads and generated images, p
   }, options, [
     record('old', 'user', multimodal(image('file_oldasset01'))),
     record('u', 'user', multimodal('before upload', image(secondAssetId, 'file-service'), 'after upload')),
-    record('image', 'tool', multimodal(generated)),
+    record('image', 'tool', multimodal(generated), {
+      status: 'finished_successfully', channel: 'commentary', metadata: { image_gen_title: 'Generated image' },
+    }),
     record('a', 'assistant', multimodal('repeated image', image(secondAssetId), image(absent), 'end')),
   ]);
   const { info, blob } = await promise;
   assert.equal(info.name, 'Example title-last-1.zip');
   assert.equal(info.exchanges, 1);
   assert.equal(info.images, 2);
-  assert.deepEqual(info.warnings, { missing: 1, unsupported: 0, placement: 0 });
+  assert.deepEqual(info.warnings, { missing: 1, unsupported: 0, placement: 0, preview: 0 });
   assert.ok(!calls.join('\n').includes('file_oldasset01'));
   assert.equal(calls.filter(path => path.startsWith(secondAsset + '?')).length, 1);
   assert.deepEqual(updates.filter(value => value.stage === 'images').map(value => [value.done, value.total]),
@@ -135,11 +137,11 @@ test('bounded image concurrency does not change first-appearance paths or duplic
   let most = 0;
   const conversation = { title: 'Examples', exchanges: [{
     user: { role: 'user', parts: [
-      { type: 'asset', id: assetId },
-      { type: 'asset', id: secondAssetId, boundary: true },
-      { type: 'asset', id: thirdAsset },
-      { type: 'asset', id: assetId },
-      { type: 'asset' },
+      { type: 'asset', category: 'uploaded', id: assetId },
+      { type: 'asset', category: 'uploaded', id: secondAssetId, boundary: true },
+      { type: 'asset', category: 'uploaded', id: thirdAsset },
+      { type: 'asset', category: 'uploaded', id: assetId },
+      { type: 'asset', category: 'uploaded' },
     ] }, assistants: [],
   }] };
   const fetchImage = async id => {
@@ -152,7 +154,7 @@ test('bounded image concurrency does not change first-appearance paths or duplic
       concurrent--;
     }
   };
-  const collecting = collectImages(conversation, true, fetchImage, () => {}, signal(), () => {});
+  const collecting = collectImages(conversation, true, fetchImage, () => assert.fail('No public fetch'), () => {}, signal(), () => {});
   assert.deepEqual(requested, [assetId, secondAssetId]);
   second.resolve(new Blob([gif], { type: 'image/gif' }));
   await thirdStarted.promise;
@@ -160,7 +162,7 @@ test('bounded image concurrency does not change first-appearance paths or duplic
   const result = await collecting;
   assert.equal(most, 2);
   assert.deepEqual(result.files.map(file => file.path), ['images/image-001.png', 'images/image-002.gif', 'images/image-003.png']);
-  assert.deepEqual(result.warnings, { unsupported: 0, missing: 1, placement: 1 });
+  assert.deepEqual(result.warnings, { unsupported: 0, missing: 1, placement: 1, preview: 0 });
   assert.deepEqual(result.conversation.exchanges[0].user.parts, [
     { type: 'image', path: 'images/image-001.png' },
     { type: 'image', path: 'images/image-002.gif' },
@@ -212,4 +214,202 @@ test('archive limits, unsafe paths and in-progress cancellation fail without a p
     [{ path: 'images/image-001.png', blob: image }], controller.signal);
   setTimeout(() => controller.abort(), 0);
   await assert.rejects(archive, { name: 'AbortError' });
+});
+
+const publicHost = 'https://images.example.com';
+function mixedExport(records, options, route) {
+  const native = simulated((url, request) => {
+    if (url.pathname === root) return json(page(records));
+    return route(url, request);
+  });
+  const requests = [];
+  const stages = [];
+  const promise = exportConversation({
+    chat, options, signal: signal(), readAccount: () => 'fixture-account', checkSource() {},
+    wait: async () => {},
+    async fetch(url, request) {
+      requests.push(url.href);
+      if (url.origin === 'https://chatgpt.com') return native.fetch(url, request);
+      assert.equal(request.credentials, 'omit');
+      assert.equal(request.mode, 'cors');
+      assert.equal(request.targetAddressSpace, 'public');
+      assert.equal(request.referrerPolicy, 'no-referrer');
+      assert.equal(request.redirect, 'manual');
+      assert.equal(new Headers(request.headers).has('Authorization'), false);
+      assert.equal(new Headers(request.headers).has('chatgpt-account-id'), false);
+      return route(url, request);
+    },
+    report: progress => stages.push(progress),
+  });
+  return { promise, requests, stages };
+}
+
+test('selected uploads, generated results and anchored galleries share one collector and archive', async () => {
+  const marker = '\uE200image_group\uE202turn0image0\uE201';
+  const answer = 'Before ' + marker + ' after.';
+  const inline = '![Oak](' + publicHost + '/oak.png?sig=temporary)';
+  const fallback = 'file_generated2';
+  const records = [
+    record('old', 'user', 'old'),
+    record('old-reply', 'assistant', '![Earlier](' + publicHost + '/outside-range.png)'),
+    record('u', 'user', multimodal('upload ![Authored sample](' + publicHost + '/user-syntax.png)', image(assetId))),
+    record('tool-result', 'tool', multimodal({ ...image(fallback), metadata: { generation: { gen_id: 'fixture' } } }), {
+      status: 'finished_successfully', channel: 'commentary', metadata: { image_gen_title: 'Image created' },
+    }),
+    record('a', 'assistant', answer + '\n\n-' + ' See ' + inline + ' and done.', {
+      metadata: { content_references: [{
+        type: 'image_group', matched_text: marker, start_idx: 7, end_idx: 7 + marker.length,
+        images: [
+          { image_result: { title: 'Full image', content_url: publicHost + '/oak.png?sig=temporary',
+            thumbnail_url: publicHost + '/unneeded.png' } },
+          { image_result: { title: 'Preview example', content_url: publicHost + '/denied.png',
+            thumbnail_url: publicHost + '/visible-preview.gif', url: 'https://example.com/source?token=private' } },
+        ],
+      }] },
+    }),
+  ];
+  let inFlight = 0;
+  let maximum = 0;
+  const { promise, requests, stages } = mixedExport(records, options, async url => {
+    maximum = Math.max(maximum, ++inFlight);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      if (url.pathname.startsWith('/backend-api/files/download/')) return fixtureMetadata(url.pathname.split('/').at(-1));
+      if (url.pathname === estuary || url.pathname === '/oak.png') return imageResponse(png, 'image/png');
+      if (url.pathname === '/denied.png') return status(403);
+      if (url.pathname === '/visible-preview.gif') return imageResponse(gif, 'image/gif');
+      assert.fail('Unexpected image request');
+    } finally {
+      inFlight--;
+    }
+  });
+  const { info, blob } = await promise;
+  assert.equal(maximum, 2);
+  assert.equal(info.images, 4);
+  assert.deepEqual(info.warnings, { missing: 0, unsupported: 0, placement: 0, preview: 1 });
+  assert.equal(requests.filter(url => url.includes('/oak.png')).length, 1);
+  assert.doesNotMatch(requests.join('\n'), /outside-range|user-syntax|unneeded\.png|example\.com\/source/);
+  assert.deepEqual(stages.filter(state => state.stage === 'images').map(state => state.done), [0, 1, 2, 3, 4]);
+  const archive = unzipSync(new Uint8Array(await blob.arrayBuffer()));
+  assert.deepEqual(archive['images/image-004.gif'], gif);
+  const document = new TextDecoder().decode(archive['ChatGPT-last-1.md']);
+  assert.match(document, /Before !\[Image\]\(images\/image-003.png\).*Full image.*!\[Image\]\(images\/image-004.gif\).*Preview example.*after\./);
+  assert.match(document, /- See !\[Image\]\(images\/image-003.png\).*Oak.*and done\./);
+  assert.doesNotMatch(document, /sig=|token=|image_group|fixture-account/);
+});
+
+test('public redirects, local destinations and blocked responses stay unavailable without losing text', async () => {
+  const sources = [
+    'https://127.1/local.png', 'https://[::1]/local.png', 'https://server.local/secret.png',
+    'https://user:pass@images.example.com/auth.png', 'http://images.example.com/insecure.png',
+    publicHost + '/redirect.png', publicHost + '/cors.png',
+  ];
+  const message = sources.map((src, n) => 'item ' + n + ' ![label](' + src + ') remains').join('\n\n');
+  const records = [record('u', 'user', 'Question'), record('a', 'assistant', message)];
+  const { promise, requests } = mixedExport(records, options, url => {
+    if (url.pathname === '/redirect.png') return Response.redirect('https://127.0.0.1/sensitive', 302);
+    if (url.pathname === '/cors.png') throw new TypeError('Browser denied cross-origin access');
+    assert.fail('Unexpected public image request');
+  });
+  const { info, blob } = await promise;
+  assert.equal(info.images, 0);
+  assert.equal(info.warnings.missing, 7);
+  assert.ok(info.name.endsWith('.md'));
+  const output = await blob.text();
+  assert.equal(output.match(/\[Image unavailable\]/g)?.length, 7);
+  assert.equal(output.match(/remains/g)?.length, 7);
+  assert.doesNotMatch(output, /user:pass|127\.1|server\.local/);
+  assert.equal(requests.filter(url => url.startsWith(publicHost)).length, 4);
+  assert.doesNotMatch(requests.join('\n'), /sensitive|server\.local|insecure\.png/);
+
+  const disabled = mixedExport(records, { ...options, images: false }, () => assert.fail('Images disabled'));
+  const disabledResult = await disabled.promise;
+  assert.equal((await disabledResult.blob.text()).match(/\[Image omitted — image export disabled\]/g)?.length, 7);
+  assert.equal(disabled.stages.some(stage => stage.stage === 'images'), false);
+});
+
+test('image placement warning describes unavailable and omitted boundary references accurately', async () => {
+  const records = [
+    record('u', 'user', 'Question'),
+    record('a', 'assistant', 'Visible answer', { metadata: { content_references: [
+      { type: 'image_v2', images: [{ title: 'Associated gallery', content_url: publicHost + '/image.png' }] },
+      { type: 'image_group', prompt_text: 'a search query alone' },
+    ] } }),
+  ];
+  const disabled = await mixedExport(records, { ...options, images: false },
+    () => assert.fail('Image export is disabled')).promise;
+  assert.deepEqual(disabled.info.warnings, { missing: 0, unsupported: 0, placement: 1, preview: 0 });
+  assert.match(await disabled.blob.text(), /Visible answer\n\n\[Image omitted — image export disabled\].*Associated gallery/);
+  const unavailable = await mixedExport(records, options, () => status(403)).promise;
+  assert.deepEqual(unavailable.info.warnings, { missing: 1, unsupported: 0, placement: 1, preview: 0 });
+  assert.match(await unavailable.blob.text(), /Visible answer\n\n\[Image unavailable\].*Associated gallery/);
+});
+
+test('saved interactive galleries use only resolved widgets associated with their visible fallback markers', async () => {
+  // Saved-response shape from the sanitized interactive-image-groups fixture.
+  const group = query => '\uE200image_group\uE202' + JSON.stringify({ query: [query], layout: 'carousel' }) + '\uE201';
+  const widget = (query, path, loading = false) => ({ componentName: 'AsyncImage', status: 'resolved',
+    state: { is_loading: loading, images: [{ image_search_query: query, title: query,
+      content_url: publicHost + path, thumbnail_url: publicHost + '/thumb.gif' }] },
+  });
+  const records = [
+    record('u', 'user', 'Where should I go?'),
+    record('a', 'assistant', '<card>Render interactive app</card>', { metadata: {
+      model_dil_v2: {
+        fallbackMarkdown: 'First ' + group('Museum') + ' then ' + group('Park') + ' end.',
+        appData: { opGenui: { componentResults: {
+          component_0: widget('Park', '/park.gif'), component_1: widget('Museum', '/museum.png'),
+          component_2: widget('Unrelated', '/unrelated.png'), component_3: widget('Museum', '/pending.png', true),
+        } } },
+      },
+    } }),
+  ];
+  const { promise, requests } = mixedExport(records, options, url => url.pathname === '/park.gif'
+    ? imageResponse(gif, 'image/gif') : imageResponse(png, 'image/png'));
+  const { blob, info } = await promise;
+  assert.equal(info.images, 2);
+  assert.doesNotMatch(requests.join('\n'), /unrelated|pending|thumb/);
+  const archive = unzipSync(new Uint8Array(await blob.arrayBuffer()));
+  assert.match(new TextDecoder().decode(archive['ChatGPT-last-1.md']),
+    /First !\[Image\]\(images\/image-001.png\).*Museum.*then !\[Image\]\(images\/image-002.gif\).*Park.*end\./);
+});
+
+test('image delivery tries the original, then the available full rendition before a preview', async () => {
+  const marker = '\uE200image_group\uE202turn0image0\uE201';
+  const records = [record('a', 'assistant', marker, { metadata: { content_references: [{
+    type: 'image_group', matched_text: marker, start_idx: 0, end_idx: marker.length,
+    images: [{ image_result: { title: 'Example image', original_content_url: publicHost + '/original.png',
+      content_url: publicHost + '/available.png', thumbnail_url: publicHost + '/preview.gif' } }],
+  }] } })];
+  const { promise, requests } = mixedExport(records, { ...options, range: { kind: 'all' } }, url =>
+    url.pathname === '/original.png' ? status(404) : imageResponse(png, 'image/png'));
+  const { info, blob } = await promise;
+  assert.equal(info.images, 1);
+  assert.equal(info.warnings.preview, 1);
+  assert.deepEqual(requests.filter(url => url.startsWith(publicHost)),
+    [publicHost + '/original.png', publicHost + '/available.png']);
+  assert.deepEqual(unzipSync(new Uint8Array(await blob.arrayBuffer()))['images/image-001.png'], png);
+});
+
+test('cancelling the export aborts a pending public image without attempting a preview', async () => {
+  const controller = new AbortController();
+  const entered = deferred();
+  const { fetch } = simulated(() => json(page([
+    record('a', 'assistant', '![Example](' + publicHost + '/image.png)'),
+  ])));
+  const promise = exportConversation({
+    chat, options: { ...options, range: { kind: 'all' } }, signal: controller.signal, readAccount: () => null,
+    checkSource() {}, report() {},
+    fetch(url, request) {
+      if (url.origin === 'https://chatgpt.com') return fetch(url, request);
+      assert.equal(url.pathname, '/image.png');
+      return new Promise((_, reject) => {
+        request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true });
+        entered.resolve();
+      });
+    },
+  });
+  await entered.promise;
+  controller.abort();
+  await assert.rejects(promise, { name: 'AbortError' });
 });

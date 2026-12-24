@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import { createCoordinator, type CoordinatorPlatform } from './controller.ts';
-import { object, text } from './model.ts';
-import { downloadPage, jobKey, popupPage, preferencesKey, type Job } from './protocol.ts';
+import { object, text } from '../shared/model.ts';
+import { downloadPage, jobKey, popupPage, preferencesKey, type Job } from '../shared/protocol.ts';
 
 const filePageUrl = chrome.runtime.getURL(downloadPage);
 
@@ -22,7 +22,7 @@ const platform: CoordinatorPlatform = {
   tab: id => chrome.tabs.get(id),
   async inject(tabId) {
     const [main] = await chrome.scripting.executeScript({
-      target: { tabId }, world: 'ISOLATED', files: ['content.js'],
+      target: { tabId }, world: 'ISOLATED', files: ['content/entry.js'],
     });
     if (!main || main.frameId !== 0 || !main.documentId) throw new Error('Source document unavailable');
     return main.documentId;

@@ -3,7 +3,7 @@
 import {
   ExportError, fileLimit, messages, yieldToBrowser,
   type Asset, type Conversation, type Message, type Part, type SourcePart,
-} from './model.ts';
+} from '../shared/model.ts';
 
 const pathPattern = /^images\/image-\d{3,}\.(?:png|jpg|gif|webp|avif|bmp)$/;
 export function imagePath(value: string): boolean {
@@ -11,7 +11,7 @@ export function imagePath(value: string): boolean {
 }
 
 export interface SavedImage { path: string; blob: Blob }
-export interface Warnings { unsupported: number; missing: number; placement: number }
+export interface Warnings { unsupported: number; missing: number; placement: number; preview: number }
 
 async function imageExtension(blob: Blob): Promise<string | undefined> {
   const data = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
@@ -44,10 +44,14 @@ async function imageExtension(blob: Blob): Promise<string | undefined> {
 
 export async function collectImages(
   conversation: Conversation<SourcePart>, include: boolean, fetchImage: (id: string) => Promise<Blob>,
+  fetchPublic: (url: string) => Promise<Blob>,
   check: () => void, signal: AbortSignal, progress: (completed: number, total: number) => void,
 ): Promise<{ conversation: Conversation; files: SavedImage[]; warnings: Warnings }> {
-  const warnings: Warnings = { unsupported: 0, missing: 0, placement: 0 };
-  const ids = new Set<string>();
+  const warnings: Warnings = { unsupported: 0, missing: 0, placement: 0, preview: 0 };
+  const candidates = new Map<string, Asset>();
+  function identity(part: Asset): string | undefined {
+    return part.id ? 'file:' + part.id : part.url ?? part.rendition ?? part.preview;
+  }
   let unresolvable = 0;
   let processed = 0;
   for (const message of messages(conversation)) {
@@ -60,21 +64,31 @@ export async function collectImages(
       if (part.type !== 'asset') continue;
       if (part.boundary) warnings.placement++;
       if (!include) continue;
-      if (part.id) ids.add(part.id);
-      else unresolvable++;
+      const key = identity(part);
+      if (key) {
+        const first = candidates.get(key);
+        if (!first) candidates.set(key, part);
+        else {
+          const preview = first.preview ?? part.preview;
+          const rendition = first.rendition ?? part.rendition;
+          if (preview !== first.preview || rendition !== first.rendition) candidates.set(key, {
+            ...first, ...(preview ? { preview } : {}), ...(rendition ? { rendition } : {}),
+          });
+        }
+      } else unresolvable++;
     }
   }
 
   const files: SavedImage[] = [];
   const resolved = new Map<string, string>();
   if (include) {
-    const queue = [...ids];
+    const queue = [...candidates];
     const total = queue.length + unresolvable;
     let completed = unresolvable;
     let next = 0;
     let bytes = 0;
     warnings.missing = unresolvable;
-    const results: (Omit<SavedImage, 'path'> & { extension: string })[] = [];
+    const results: (Omit<SavedImage, 'path'> & { extension: string; preview: boolean })[] = [];
     let stopped = false;
     if (total) progress(completed, total);
     async function collect(): Promise<void> {
@@ -82,18 +96,26 @@ export async function collectImages(
         while (next < queue.length && !stopped) {
           check();
           const index = next++;
-          const id = queue[index];
-          if (!id) throw new ExportError('image');
-          let result: (typeof results)[number] | undefined;
-          try {
-            const blob = await fetchImage(id);
-            const extension = await imageExtension(blob);
-            if (extension) result = { blob, extension };
-          } catch (error) {
-            if (error instanceof ExportError && ['modified', 'changed', 'size'].includes(error.code)) {
-              throw error;
+          const asset = queue[index]?.[1];
+          if (!asset) throw new ExportError('image');
+          async function read(fetch: () => Promise<Blob>, preview: boolean) {
+            try {
+              const blob = await fetch();
+              const extension = await imageExtension(blob);
+              if (extension) return { blob, extension, preview };
+            } catch (error) {
+              if (error instanceof ExportError && ['modified', 'changed', 'size'].includes(error.code)) throw error;
+              check();
             }
-            check();
+            return undefined;
+          }
+          const { id, url } = asset;
+          let result = id ? await read(() => fetchImage(id), false)
+            : url ? await read(() => fetchPublic(url), false) : undefined;
+          const { rendition, preview } = asset;
+          if (!result && rendition && rendition !== url) result = await read(() => fetchPublic(rendition), true);
+          if (!result && preview && preview !== url && preview !== rendition) {
+            result = await read(() => fetchPublic(preview), true);
           }
           check();
           if (result) {
@@ -111,24 +133,29 @@ export async function collectImages(
       }
     }
     await Promise.all([collect(), collect()]);
-    for (const [index, id] of queue.entries()) {
+    for (const [index, [id]] of queue.entries()) {
       const result = results[index];
       if (!result) continue;
+      if (result.preview) warnings.preview++;
       const path = 'images/image-' + String(files.length + 1).padStart(3, '0') + '.' + result.extension;
       files.push({ path, blob: result.blob });
       resolved.set(id, path);
     }
   }
 
-  function outputPart(part: Asset): Part {
-    if (!include) return { type: 'marker', reason: 'omitted' };
-    const path = part.id ? resolved.get(part.id) : undefined;
-    return path ? { type: 'image', path } : { type: 'marker', reason: 'unavailable' };
+  function outputParts(part: Asset): Part[] {
+    const key = identity(part);
+    const path = key ? resolved.get(key) : undefined;
+    const placement = part.join ? { join: true as const } : {};
+    const image: Part = path ? { type: 'image', path, ...placement }
+      : { type: 'marker', reason: include ? 'unavailable' : 'omitted', ...placement };
+    const description = [part.caption, part.provenance].filter(Boolean).join(' · ');
+    return description ? [image, { type: 'text', text: ' (' + description + ')', join: true, literal: true }] : [image];
   }
 
   const output: Conversation = { title: conversation.title, exchanges: [] };
   function convert(message: Message<SourcePart>): Message {
-    return { role: message.role, parts: message.parts.map(part => part.type === 'asset' ? outputPart(part) : part) };
+    return { role: message.role, parts: message.parts.flatMap(part => part.type === 'asset' ? outputParts(part) : [part]) };
   }
   processed = 0;
   for (const { user, assistants } of conversation.exchanges) {

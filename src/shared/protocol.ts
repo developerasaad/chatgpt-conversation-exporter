@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
-import type { RequestProgress } from './acquisition.ts';
-import type { Warnings } from './images.ts';
+import type { RequestProgress } from '../conversation/acquisition.ts';
+import type { Warnings } from '../export/images.ts';
 import { fileLimit, object, safeFilename, savedChat, text, whole, type ErrorCode } from './model.ts';
 
 export type Progress =
@@ -56,7 +56,7 @@ export function boundSource(value: unknown): BoundSource | undefined {
 
 export function fromCoordinator(extensionId: string, sender: chrome.runtime.MessageSender): boolean {
   return sender.id === extensionId && !sender.tab && !sender.documentId &&
-    (sender.url === undefined || sender.url === 'chrome-extension://' + extensionId + '/background.js');
+    (sender.url === undefined || sender.url === 'chrome-extension://' + extensionId + '/background/service-worker.js');
 }
 
 export function sameSource(source: BoundSource, sender: chrome.runtime.MessageSender): boolean {
@@ -120,10 +120,10 @@ export function fileFrom(value: unknown): FileInfo | undefined {
   if (!safeFilename(data?.name) || !whole(data.size) || data.size === 0 || data.size > fileLimit ||
       !whole(data.exchanges) || !whole(data.messages) || data.messages === 0 || data.exchanges > data.messages ||
       !whole(data.images) || (data.images > 0) !== data.name.endsWith('.zip') ||
-      !whole(warnings?.missing) || !whole(warnings.unsupported) || !whole(warnings.placement)) return;
+      !whole(warnings?.missing) || !whole(warnings.unsupported) || !whole(warnings.placement) || (warnings.preview !== undefined && !whole(warnings.preview))) return;
   return {
     name: data.name, size: data.size, exchanges: data.exchanges, messages: data.messages, images: data.images,
-    warnings: { missing: warnings.missing, unsupported: warnings.unsupported, placement: warnings.placement },
+    warnings: { missing: warnings.missing, unsupported: warnings.unsupported, placement: warnings.placement, preview: warnings.preview ?? 0 },
   };
 }
 
@@ -136,5 +136,5 @@ export function display(job: Job): DisplayJob {
 
 export const jobKey = 'exportJob';
 export const preferencesKey = 'exportPreferences';
-export const popupPage = 'popup.html';
-export const downloadPage = 'download.html';
+export const popupPage = 'popup/index.html';
+export const downloadPage = 'offscreen/index.html';

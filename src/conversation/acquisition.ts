@@ -3,7 +3,7 @@
 import {
   chatOrigin, ExportError, object, pause, text, whole, yieldToBrowser,
   type Chat,
-} from './model.ts';
+} from '../shared/model.ts';
 
 const turnCount = '25';
 const transient = new Set([408, 429, 500, 502, 503, 504]);
@@ -159,7 +159,8 @@ function activeAnchor(records: unknown[], tree: boolean): string {
     return [
       id, message.author, message.recipient, message.channel, message.status, message.content,
       metadata?.is_visually_hidden_from_conversation, metadata?.is_user_system_message,
-      metadata?.is_redacted, metadata?.attachments,
+      metadata?.is_redacted, metadata?.attachments, metadata?.content_references,
+      metadata?.image_gen_title, metadata?.image_gen_task_id, metadata?.is_complete, metadata?.model_dil_v2,
     ];
   }));
 }
@@ -228,17 +229,8 @@ export function createAcquisition(context: Context) {
   }
 
   async function request<T>(
-    path: string, kind: RequestKind, decode: (response: Response) => Promise<T>,
+    url: URL, kind: RequestKind, init: RequestInit & { targetAddressSpace?: 'public' }, decode: (response: Response) => Promise<T>,
   ): Promise<T> {
-    const url = new URL(path, chatOrigin);
-    if (url.origin !== chatOrigin || url.username || url.password) throw new ExportError('image');
-    const headers = new Headers({
-      Accept: url.pathname === '/backend-api/estuary/content' ? 'image/*, application/octet-stream' : 'application/json',
-    });
-    if (path !== sessionPath && token) {
-      headers.set('Authorization', 'Bearer ' + token);
-      if (account) headers.set('chatgpt-account-id', account);
-    }
     for (let attempt = 1; attempt <= 3; attempt++) {
       check();
       context.requestProgress({ kind, attempt });
@@ -248,11 +240,13 @@ export function createAcquisition(context: Context) {
       let failure: ExportError;
       try {
         const response = await fetchRequest(url, {
-          method: 'GET', headers, credentials: 'same-origin', redirect: 'manual',
+          method: 'GET', ...init, redirect: 'manual',
           cache: 'no-store', referrerPolicy: 'no-referrer',
           signal: AbortSignal.any([signal, timeout.signal]),
         });
-        if (response.type === 'opaqueredirect') {
+        if (response.type === 'opaqueredirect' || response.redirected ||
+            (init.targetAddressSpace && response.url && response.url !== url.href) ||
+            (response.status >= 300 && response.status < 400)) {
           throw new ExportError(kind === 'session' ? 'signedOut' : 'denied');
         }
         if (!response.ok) {
@@ -284,8 +278,23 @@ export function createAcquisition(context: Context) {
     throw new ExportError('service');
   }
 
+  function authenticated<T>(
+    path: string, kind: RequestKind, decode: (response: Response) => Promise<T>,
+  ): Promise<T> {
+    const url = new URL(path, chatOrigin);
+    if (url.origin !== chatOrigin || url.username || url.password) throw new ExportError('image');
+    const headers = new Headers({
+      Accept: url.pathname === '/backend-api/estuary/content' ? 'image/*, application/octet-stream' : 'application/json',
+    });
+    if (path !== sessionPath && token) {
+      headers.set('Authorization', 'Bearer ' + token);
+      if (account) headers.set('chatgpt-account-id', account);
+    }
+    return request(url, kind, { headers, credentials: 'same-origin' }, decode);
+  }
+
   function get(path: string, kind: RequestKind): Promise<RecordData> {
-    return request(path, kind, async response => responseObject(await response.json()));
+    return authenticated(path, kind, async response => responseObject(await response.json()));
   }
 
   async function load(): Promise<History> {
@@ -382,14 +391,32 @@ export function createAcquisition(context: Context) {
         !location.searchParams.get('sig')) {
       throw new ExportError('image');
     }
-    return request(location.href, 'image', readImage);
+    return authenticated(location.href, 'image', readImage);
   }
 
-  return { load, verify, image, check };
+  function publicImage(value: string): Promise<Blob> {
+    const url = publicImageUrl(value);
+    if (!url) throw new ExportError('image');
+    const init = { credentials: 'omit', mode: 'cors', targetAddressSpace: 'public' } as const;
+    return request(url, 'image', init, readImage);
+  }
+
+  return { load, verify, image, publicImage, check };
 }
 
 export function fileId(value: unknown): value is string {
   return typeof value === 'string' && /^file(?:_|-)[a-zA-Z0-9]{8,128}$/.test(value);
+}
+
+export function publicImageUrl(value: unknown): URL | undefined {
+  if (typeof value !== 'string') return;
+  const url = URL.parse(value);
+  if (!url || url.protocol !== 'https:' || url.username || url.password || url.port) return;
+  const host = url.hostname.replace(/\.$/, '');
+  if (!/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/i.test(host) ||
+      /\.(?:localhost|local|localdomain|internal|home|lan|intranet|private|corp|test|invalid|onion|arpa)$/i.test(host)) return;
+  url.hash = '';
+  return url;
 }
 
 const imageLimit = 64 * 1024 * 1024;

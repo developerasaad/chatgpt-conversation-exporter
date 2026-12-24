@@ -3,9 +3,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
-import { normalize, select } from '../src/conversation.ts';
-import { formatDocument, plainText } from '../src/formats.ts';
-import { filename, optionsFrom, savedChat, safeFilename } from '../src/model.ts';
+import { normalize, select } from '../src/conversation/extraction.ts';
+import { formatDocument, plainText } from '../src/export/formats.ts';
+import { filename, optionsFrom, savedChat, safeFilename } from '../src/shared/model.ts';
 import { assetId, image, multimodal, record, secondAssetId, signal } from './fixtures.mjs';
 
 const load = records => normalize({ title: 'Example', chunks: [records] }, signal());
@@ -31,7 +31,9 @@ test('normalization preserves chronology, leading output, separate responses, im
     record('context', 'assistant', { content_type: 'model_editable_context', text: 'internal' }),
     record('tool', 'tool', 'tool-only'),
     record('not-generated', 'tool', multimodal(image(assetId), 'raw tool output')),
-    record('visible', 'tool', multimodal('tool-only text', generated)),
+    record('visible', 'tool', multimodal('tool-only text', generated), {
+      status: 'finished_successfully', metadata: { image_gen_title: 'Generated image' },
+    }),
     record('a', 'assistant', 'same phrase'),
     record('b', 'assistant', 'same phrase'),
     record(undefined, 'assistant', 'same phrase'),
@@ -48,12 +50,12 @@ test('normalization preserves chronology, leading output, separate responses, im
   assert.equal(prelude.user, null);
   assert.equal(prelude.assistants[0].parts[0].text, 'Welcome');
   assert.deepEqual(exchange.user.parts, [
-    { type: 'text', text: '    before\n' }, { type: 'asset', id: assetId }, { type: 'text', text: 'after  ' },
+    { type: 'text', text: '    before\n' }, { type: 'asset', category: 'uploaded', id: assetId }, { type: 'text', text: 'after  ' },
   ]);
   assert.equal(exchange.assistants.length, 5);
-  assert.deepEqual(exchange.assistants[0], { role: 'assistant', parts: [{ type: 'asset', id: secondAssetId }] });
+  assert.deepEqual(exchange.assistants[0], { role: 'assistant', parts: [{ type: 'asset', category: 'generated', id: secondAssetId }] });
   assert.ok(exchange.assistants.slice(1).every(answer => answer.parts[0].text === 'same phrase'));
-  assert.deepEqual(imageOnly.user.parts, [{ type: 'asset', id: secondAssetId }]);
+  assert.deepEqual(imageOnly.user.parts, [{ type: 'asset', category: 'uploaded', id: secondAssetId }]);
   assert.deepEqual(unanswered.assistants, []);
   assert.doesNotMatch(JSON.stringify(result), /private tool data|raw tool output|redacted-only|same-wrapper-id/);
 });
@@ -75,17 +77,14 @@ test('known visible non-text forms keep extractable text and an in-place marker'
   const result = await load([record('a', 'user', multimodal(
     { content_type: 'audio_transcription', text: 'audio words' },
     { content_type: 'video_asset_pointer' },
-    { content_type: 'new_visible_part', text: 'extractable' },
     'plain text',
   ), { metadata: { attachments: [{ id: secondAssetId, mime_type: 'image/png' }, { id: 'pdf', mime_type: 'application/pdf' }] } })]);
   assert.deepEqual(result.exchanges[0].user.parts, [
     { type: 'text', text: 'audio words' },
     { type: 'marker', reason: 'unsupported', description: 'Audio content is not supported' },
     { type: 'marker', reason: 'unsupported', description: 'Video content is not supported' },
-    { type: 'text', text: 'extractable' },
-    { type: 'marker', reason: 'unsupported', description: 'Unsupported message content' },
     { type: 'text', text: 'plain text' },
-    { type: 'asset', id: secondAssetId, boundary: true },
+    { type: 'asset', category: 'uploaded', id: secondAssetId, boundary: true },
   ]);
 });
 
@@ -203,7 +202,7 @@ test('all four formats preserve selected order, messages, images, code, math, li
     }
     assert.deepEqual(JSON.parse(outputs.json), { schemaVersion: 1, ...model });
     assert.equal(outputs.json, await (await formatDocument(model, 'json', signal())).text());
-    assert.ok(outputs.md.includes(prose));
+    assert.ok(outputs.md.includes(prose.replace('![pixel](https://outside.test/image.png)', '\\![pixel](https://outside.test/image.png)')));
     assert.match(outputs.md, /```sh\n  echo one\n```\n\n---\n\n## ChatGPT/);
     assert.equal([...outputs.md.matchAll(/^## ChatGPT$/gm)].length, 2);
     assert.match(outputs.txt, /User:\nHeading bold and emphasis/);
@@ -269,4 +268,170 @@ test('overflowing table rows retain every cell in TXT and HTML', async () => {
   } finally {
     dom.window.close();
   }
+});
+
+test('completed generated results can cross the commentary guard without exposing tool text', async () => {
+  // Shape derived from the saved multimodal result in the recorded ChatGPT image walkthrough.
+  const result = id => ({ ...image(id), metadata: { generation: { gen_id: 'fixture-gen' },
+    dalle: { gen_id: 'fixture-gen', prompt: 'tool prompt' } } });
+  const finished = { status: 'finished_successfully', channel: 'commentary',
+    metadata: { image_gen_title: 'Image created' } };
+  const conversation = await load([
+    record('u', 'user', 'Generate an image'),
+    record('tool', 'tool', multimodal(result(assetId), 'raw tool text'), finished),
+    record('assistant-result', 'assistant', multimodal(result(secondAssetId), 'non-final text'), finished),
+    record('same-visible', 'assistant', multimodal('visible caption', result(assetId), result(assetId)), {
+      status: 'finished_successfully',
+    }),
+    record('preview', 'tool', multimodal(result('file_preview123')), {
+      ...finished, metadata: { ...finished.metadata, is_complete: false },
+    }),
+    record('hidden-result', 'tool', multimodal(result('file_hidden123')), {
+      ...finished, metadata: { ...finished.metadata, is_visually_hidden_from_conversation: true },
+    }),
+    record('internal-result', 'tool', multimodal(result('file_internal123')), { ...finished, recipient: 'assistant' }),
+    record('ordinary-commentary', 'assistant', 'hidden commentary', finished),
+    record('other-tool', 'tool', multimodal(result('file_unknown123')), {
+      ...finished, metadata: {},
+    }),
+  ]);
+  const assistants = conversation.exchanges[0].assistants;
+  assert.deepEqual(assistants.map(message => message.parts), [
+    [{ type: 'asset', category: 'generated', id: secondAssetId }],
+    [
+      { type: 'text', text: 'visible caption' },
+      { type: 'asset', category: 'generated', id: assetId },
+      { type: 'asset', category: 'generated', id: assetId },
+    ],
+  ]);
+});
+
+test('unclassified multimodal text fails while classified internal objects stay excluded', async () => {
+  await assert.rejects(load([record('u', 'user', multimodal(
+    { content_type: 'unknown', text: 'private or visible is unresolved' }, 'visible',
+  ))]), { code: 'schema' });
+  const conversation = await load([record('u', 'user', multimodal(
+    { content_type: 'thoughts', text: 'internal thought' }, 'visible',
+  ))]);
+  assert.deepEqual(conversation.exchanges[0].user.parts, [{ type: 'text', text: 'visible' }]);
+});
+
+test('recognized static presentation keeps labels and preserves literal and dynamic notation', async () => {
+  const content = [
+    '{@body const [enabled,setEnabled]=DIL.useState(true)}',
+    '<card gap={3}>',
+    '<caption>Weather</caption>',
+    '<icon name="cloud"/>',
+    '<text>{enabled ? "Yes" : "No"}</text>',
+    '</card>',
+    '',
+    '```html',
+    '<card><caption>literal example</caption></card>',
+    '```',
+  ].join('\n');
+  const conversation = await load([record('a', 'assistant', content + '\n\nOutside <box>with no known context</box>')]);
+  const body = conversation.exchanges[0].assistants[0].parts.map(part => part.text).join('');
+  assert.match(body, /Weather/);
+  assert.match(body, /\{enabled \? "Yes" : "No"\}/);
+  assert.match(body, /```html\n<card><caption>literal example<\/caption><\/card>\n```/);
+  assert.match(body, /Outside <box>with no known context<\/box>/);
+  assert.doesNotMatch(body, /DIL\.useState|name="cloud"/);
+  const ambiguous = await load([record('b', 'assistant', '<box>Plain markup</box>')]);
+  assert.equal(ambiguous.exchanges[0].assistants[0].parts[0].text, '<box>Plain markup</box>');
+});
+
+test('inline images retain list and table context, captions, and literal examples in all formats', async () => {
+  const { collectImages } = await import('../src/export/images.ts');
+  const { png } = await import('./fixtures.mjs');
+  const host = 'https://images.example.com/';
+  const marker = '\uE200image_inline\uE202turn0image0\uE201';
+  const source = [
+    '- Before ![Leaf](' + host + 'leaf.png?sig=temporary "Green") after',
+    '',
+    '| Item | Preview |',
+    '| --- | --- |',
+    '| A | shown ![B][example] and more |',
+    '',
+    '[example]: ' + host + 'bird.png?sig=temporary',
+    '',
+    'Start ' + marker + ' end.',
+    '',
+    'Ordinary [link](' + host + 'ordinary.png), and literal `![code](' + host + 'code.png)`.',
+    '',
+    '```md',
+    '![example](' + host + 'fenced.png)',
+    '```',
+    '',
+    '<img src="' + host + 'raw.png">',
+  ].join('\n');
+  const records = [record('a', 'assistant', source, { metadata: { content_references: [{
+    type: 'image_inline', matched_text: marker, start_idx: source.indexOf(marker),
+    end_idx: source.indexOf(marker) + marker.length, alt: 'Inline bird',
+    asset_pointer_links: ['browse:?url=' + encodeURIComponent(host + 'inline.png?sig=temporary')],
+    clicked_from_url: 'https://example.com/birds', clicked_from_title: 'Birds',
+  }] } })];
+  const normalized = await load(records);
+  const requests = [];
+  const saved = await collectImages(normalized, true, () => assert.fail(), async url => {
+    requests.push(url);
+    return new Blob([png], { type: 'image/png' });
+  }, () => {}, signal(), () => {});
+  assert.deepEqual(requests, [host + 'leaf.png?sig=temporary', host + 'bird.png?sig=temporary', host + 'inline.png?sig=temporary']);
+  const dom = new JSDOM();
+  try {
+    const result = {};
+    for (const format of ['txt', 'md', 'json', 'html']) {
+      result[format] = await (await formatDocument(saved.conversation, format, signal(), dom.window)).text();
+      assert.doesNotMatch(result[format], /sig=temporary|turn0image0|asset_pointer_links/);
+      assert.match(result[format], /Green/);
+      assert.match(result[format], /Inline bird/);
+    }
+    assert.match(result.txt, /- Before \[Image: images\/image-001.png\].* after/);
+    assert.match(result.txt, /\| A \| shown \[Image: images\/image-002.png\].*and more/);
+    assert.match(result.md, /\| A \| shown !\[Image\]\(images\/image-002.png\).*and more/);
+    assert.match(result.md, /&lt;img src=/);
+    assert.match(result.md, /`!\[code\]/);
+    const parsed = JSON.parse(result.json);
+    const parts = parsed.exchanges[0].assistants[0].parts;
+    assert.equal(parts[1].type, 'image');
+    assert.ok(parts.every(part => !('join' in part) && !('literal' in part)));
+    const html = new JSDOM(result.html);
+    try {
+      const doc = html.window.document;
+      assert.equal(doc.querySelector('li img')?.getAttribute('src'), 'images/image-001.png');
+      assert.equal(doc.querySelector('td img')?.getAttribute('src'), 'images/image-002.png');
+      assert.equal(doc.querySelectorAll('img').length, 3);
+      assert.match(doc.querySelector('li').textContent, /Before .*Green.* after/);
+      assert.match(doc.querySelector('pre').textContent, /fenced.png/);
+    } finally { html.window.close(); }
+  } finally { dom.window.close(); }
+});
+
+test('saved image-only tool shapes without generation metadata use their active-turn association', async () => {
+  // Adapted from pionxzh/chatgpt-exporter's sanitized saved image-generation
+  // fixture: final + hidden copy and paired commentary + a settled turn.
+  const shaped = id => multimodal({ ...image(id), width: 1024, height: 1024 });
+  const author = { role: 'tool', name: 'internal_tool' };
+  const call = id => record(id, 'assistant', { content_type: 'code', text: 'private tool call' },
+    { recipient: author.name, channel: 'commentary' });
+  const chat = await load([
+    record('u1', 'user', 'First request'),
+    record('final', 'tool', shaped(assetId), { author, channel: 'final' }),
+    record('hidden-copy', 'tool', shaped(assetId),
+      { author, channel: 'commentary', metadata: { is_visually_hidden_from_conversation: true } }),
+    record('u2', 'user', 'Edit the result'),
+    call('call'),
+    record('commentary', 'tool', shaped(secondAssetId), { author, channel: 'commentary' }),
+    record('settled', 'assistant', 'The edited image is ready.'),
+    record('u3', 'user', 'Continue'),
+    call('unfinished-call'),
+    record('preview', 'tool', shaped(assetId), { author, channel: 'commentary' }),
+    record('unrelated', 'tool', shaped(assetId), { author: { role: 'tool', name: 'other' }, channel: 'final' }),
+  ]);
+  assert.deepEqual(chat.exchanges.map(exchange => exchange.assistants.map(message => message.parts)), [
+    [[{ type: 'asset', category: 'generated', id: assetId }]],
+    [[{ type: 'asset', category: 'generated', id: secondAssetId }],
+      [{ type: 'text', text: 'The edited image is ready.' }]],
+    [],
+  ]);
 });

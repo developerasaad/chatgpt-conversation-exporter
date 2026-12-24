@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
-import { customCount, errorCode, errors, object, optionsFrom, savedChat, type Options } from './model.ts';
+import { customCount, errorCode, errors, object, optionsFrom, savedChat, type Options } from '../shared/model.ts';
 import {
   active, display, jobKey, preferencesKey, type DisplayJob, type Job,
-} from './protocol.ts';
-import type { RequestProgress } from './acquisition.ts';
+} from '../shared/protocol.ts';
+import type { RequestProgress } from '../conversation/acquisition.ts';
 
 function get<T extends HTMLElement>(id: string, type: { new(): T }): T {
   const node = document.getElementById(id);
@@ -15,20 +15,20 @@ function get<T extends HTMLElement>(id: string, type: { new(): T }): T {
 const form = get('configuration', HTMLFormElement);
 const range = get('range', HTMLSelectElement);
 const custom = get('custom', HTMLInputElement);
-const customField = get('custom-field', HTMLElement);
 const images = get('images', HTMLInputElement);
-const exportButton = get('export', HTMLButtonElement);
+const loading = get('loading', HTMLParagraphElement);
+const action = get('action', HTMLButtonElement);
 const formError = get('form-error', HTMLParagraphElement);
 const fileHint = get('file-hint', HTMLParagraphElement);
 const panel = get('job', HTMLElement);
 const heading = get('job-heading', HTMLHeadingElement);
 const detail = get('job-detail', HTMLParagraphElement);
+const retryDetail = get('retry-detail', HTMLParagraphElement);
 const progress = get('progress', HTMLProgressElement);
 const warningsList = get('warnings', HTMLUListElement);
 const summary = get('file-summary', HTMLDivElement);
 const name = get('filename', HTMLElement);
 const counts = get('file-counts', HTMLParagraphElement);
-const action = get('job-action', HTMLButtonElement);
 const actionError = get('action-error', HTMLParagraphElement);
 
 let tab: chrome.tabs.Tab | undefined;
@@ -52,14 +52,14 @@ function collect(): Options | undefined {
 function formState(): void {
   const isCustom = range.value === 'custom';
   const validCustom = !isCustom || customCount(custom.value) !== undefined;
-  customField.hidden = !isCustom;
+  custom.hidden = !isCustom;
   custom.setAttribute('aria-invalid', String(!validCustom));
   const supported = Boolean(savedChat(tab?.url)) && !tab?.discarded &&
     (tab?.pendingUrl === undefined || savedChat(tab.pendingUrl)?.url === savedChat(tab.url)?.url);
   const message = !ready ? '' : !supported ? errors.unsupported
     : !validCustom ? 'Enter a positive whole number of exchanges.' : formFailure;
   setText(formError, message);
-  exportButton.disabled = !ready || pending || !supported || !validCustom;
+  action.disabled = !ready || pending || !supported || !validCustom;
   setText(fileHint, images.checked ? 'Downloads a ZIP when images are saved.' :
     'Downloads a ' + String(new FormData(form).get('format')).toUpperCase() + ' file.');
 }
@@ -115,22 +115,23 @@ function requestText(request?: RequestProgress): string {
 }
 
 function show(next?: DisplayJob): void {
-  const wasRunning = job !== undefined && active(job.state);
-  const wasVisible = !panel.hidden;
   job = next;
   panel.hidden = !job;
   form.hidden = Boolean(job);
-  setText(actionError, '');
   if (!job) {
+    action.type = 'submit';
+    action.classList.remove('secondary');
+    setText(action, 'Export conversation');
     formState();
-    if (wasVisible) (exportButton.disabled ? range : exportButton).focus();
     return;
   }
+  action.type = 'button';
+  setText(fileHint, '');
   const state = job.state;
   panel.dataset.tone = state.stage;
   const running = active(state);
   progress.hidden = !running;
-  progress.removeAttribute('value');
+  if (state.stage !== 'images' && progress.hasAttribute('value')) progress.removeAttribute('value');
   action.disabled = pending || state.stage === 'downloading' && state.cancelling === true;
   action.classList.toggle('secondary', running);
   setText(action, running ? 'Cancel' : state.stage === 'failed' || state.stage === 'cancelled' ? 'Try again' : 'Done');
@@ -139,24 +140,25 @@ function show(next?: DisplayJob): void {
 
   let label: string;
   let description = '';
+  let retry = '';
   switch (state.stage) {
     case 'validating': label = 'Checking conversation'; break;
     case 'retrieving':
       label = 'Retrieving conversation';
       description = countText(state.pages, 'page') + ' · ' + countText(state.records, 'record');
-      if (requestText(state.request)) description += ' · ' + requestText(state.request);
+      retry = requestText(state.request);
       break;
     case 'processing': label = 'Processing conversation'; break;
     case 'images':
       label = 'Collecting images';
       description = number.format(state.done) + ' of ' + countText(state.total, 'image') + ' processed';
-      if (requestText(state.request)) description += ' · ' + requestText(state.request);
-      progress.max = state.total;
-      progress.value = state.done;
+      retry = requestText(state.request);
+      if (progress.max !== state.total) progress.max = state.total;
+      if (progress.value !== state.done || !progress.hasAttribute('value')) progress.value = state.done;
       break;
     case 'formatting':
       label = state.checking ? 'Checking for changes' : state.packaging ? 'Packaging ZIP' : 'Formatting document';
-      description = requestText(state.request);
+      retry = requestText(state.request);
       break;
     case 'downloading':
       label = state.cancelling ? 'Cancelling download' : 'Downloading';
@@ -171,32 +173,35 @@ function show(next?: DisplayJob): void {
       break;
   }
   setText(heading, label);
-  setText(detail, description);
+  setText(retryDetail, retry);
+  if (detail.textContent !== description) detail.textContent = description;
   const file = job.file;
   if (!summary.hidden && file) {
     setText(name, file.name);
     setText(counts, [sizeText(file.size), countText(file.exchanges, 'exchange'),
       countText(file.messages, 'message'), ...(file.images ? [countText(file.images, 'image')] : [])].join(' · '));
-    const { missing, unsupported, placement } = file.warnings;
+    const { missing, unsupported, placement, preview } = file.warnings;
     const notes = [
       missing ? countText(missing, 'image') + ' unavailable.' : '',
       unsupported ? countText(unsupported, 'content part') + ' marked as unsupported.' : '',
-      placement ? countText(placement, 'image') + ' placed at the associated message boundary.' : '',
+      preview ? countText(preview, 'image') + ' saved as a displayed preview or available rendition.' : '',
+      placement ? countText(placement, 'image reference') + ' shown at its message boundary.' : '',
     ].filter(Boolean);
-    warningsList.replaceChildren(...notes.map(note => {
-      const item = document.createElement('li');
-      item.textContent = note;
-      return item;
-    }));
+    if (Array.from(warningsList.children, item => item.textContent).join('\n') !== notes.join('\n')) {
+      warningsList.replaceChildren(...notes.map(note => {
+        const item = document.createElement('li');
+        item.textContent = note;
+        return item;
+      }));
+    }
     warningsList.hidden = !notes.length;
   }
-  if (!wasVisible || wasRunning !== running) heading.focus();
 }
 
 form.addEventListener('submit', event => {
   event.preventDefault();
   const options = collect();
-  if (!options || tab?.id === undefined || exportButton.disabled || pending) return;
+  if (!options || tab?.id === undefined || action.disabled || pending) return;
   formFailure = '';
   pending = true;
   formState();
@@ -211,6 +216,7 @@ form.addEventListener('submit', event => {
 action.addEventListener('click', () => {
   if (!job || pending) return;
   const id = job.id;
+  setText(actionError, '');
   pending = true;
   action.disabled = true;
   void send(active(job.state) ? 'cancel' : 'dismiss', { id }).then(response => {
@@ -228,19 +234,19 @@ async function readJob(revision: number): Promise<void> {
 
 chrome.storage.session.onChanged.addListener(changes => {
   if (changes[jobKey]) {
-    void readJob(++storageRevision).catch(() => setText(actionError, errors.interrupted));
+    storageRevision++;
+    if (ready) void readJob(storageRevision).catch(() => setText(actionError, errors.interrupted));
   }
 });
 
 chrome.tabs.onUpdated.addListener((id, _change, current) => {
   if (id === tab?.id) {
     tab = current;
-    formState();
+    if (ready && !job) formState();
   }
 });
 
 async function initialize(): Promise<void> {
-  const revision = storageRevision;
   const [tabs, saved, response] = await Promise.all([
     chrome.tabs.query({ active: true, currentWindow: true }),
     chrome.storage.local.get(preferencesKey),
@@ -249,13 +255,16 @@ async function initialize(): Promise<void> {
   tab = tabs[0];
   const options = optionsFrom(saved[preferencesKey]);
   if (options) restorePreferences(options);
-  ready = true;
   if (errorCode(response.error)) formFailure = errors[response.error];
-  if (revision === storageRevision) await readJob(revision);
-  formState();
+  for (;;) {
+    const revision = storageRevision;
+    const stored = (await chrome.storage.session.get<{ exportJob?: Job }>(jobKey)).exportJob;
+    if (revision !== storageRevision) continue;
+    ready = true;
+    loading.hidden = true;
+    show(stored ? display(stored) : undefined);
+    break;
+  }
 }
 
-void initialize().catch(() => {
-  formFailure = errors.interrupted;
-  setText(formError, formFailure);
-});
+void initialize().catch(() => setText(loading, errors.interrupted));

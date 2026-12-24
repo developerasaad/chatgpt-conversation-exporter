@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
-import { exportConversation } from './export.ts';
+import { exportConversation } from '../export/pipeline.ts';
 import {
   errorCode, ExportError, failureCode, object, optionsFrom, savedChat, type Chat, type Options,
-} from './model.ts';
-import { fromCoordinator, jobId, type Progress } from './protocol.ts';
+} from '../shared/model.ts';
+import { fromCoordinator, jobId, type Progress } from '../shared/protocol.ts';
 
 interface RunningJob {
   id: string;

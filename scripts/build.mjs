@@ -8,7 +8,8 @@ const dist = 'dist';
 await rm(dist, { recursive: true, force: true });
 await mkdir(dist);
 const { metafile } = await build({
-  entryPoints: ['src/background.ts', 'src/content.ts', 'src/download.ts', 'src/popup.ts'],
+  entryPoints: ['src/background/service-worker.ts', 'src/content/entry.ts', 'src/offscreen/document.ts', 'src/popup/popup.ts'],
+  outbase: 'src',
   outdir: dist,
   bundle: true,
   format: 'iife',
@@ -19,7 +20,7 @@ const { metafile } = await build({
   metafile: true,
 });
 
-for (const name of ['manifest.json', 'popup.html', 'popup.css', 'download.html', 'icons']) {
+for (const name of ['manifest.json', 'popup/index.html', 'popup/popup.css', 'offscreen/index.html', 'assets/icons']) {
   await cp(join('src', name), join(dist, name), { recursive: true });
 }
 

@@ -4,7 +4,7 @@ import createDOMPurify, { type WindowLike } from 'dompurify';
 import MarkdownIt, { type Token } from 'markdown-it';
 import { imagePath } from './images.ts';
 import { ExportError, messages, yieldToBrowser, type Conversation, type Format,
-  type Marker, type Message, type Part } from './model.ts';
+  object, text, whole, type Marker, type Message } from '../shared/model.ts';
 
 const markdown = new MarkdownIt({ html: false });
 const markdownBoundary = new MarkdownIt({ html: true });
@@ -33,7 +33,11 @@ markdown.inline.ruler.before('escape', 'math_source', (state, silent) => {
   }
   if (end <= body || end + closing.length > state.posMax) return false;
   if (opening === '$' && source.slice(body, end).includes('\n')) return false;
-  if (!silent) state.push('math_source', '', 0).content = source.slice(start, end + closing.length);
+  if (!silent) {
+    const token = state.push('math_source', '', 0);
+    token.content = source.slice(start, end + closing.length);
+    if (state.env.scanSource) token.meta = { start, end: end + closing.length };
+  }
   state.pos = end + closing.length;
   return true;
 });
@@ -112,15 +116,144 @@ markdown.renderer.rules.link_close = (tokens, index) => {
   }
   return '';
 };
+// Capture positions from the existing parser rules. The sentinel locates the
+// named rule through the public ruler API without depending on its JS name.
+function trackInline(ruleName: string, tokenType: string): void {
+  const sentinel = () => false;
+  const sentinelName = 'source_position_' + ruleName;
+  markdown.inline.ruler.before(ruleName, sentinelName, sentinel);
+  const rules = markdown.inline.ruler.getRules('');
+  const rule = rules[rules.indexOf(sentinel) + 1];
+  if (!rule) throw new Error('Markdown rule unavailable');
+  markdown.inline.ruler.disable(sentinelName);
+  markdown.inline.ruler.at(ruleName, (state, silent) => {
+    const start = state.pos;
+    const before = state.tokens.length;
+    const matched = rule(state, silent);
+    if (matched && !silent && state.env.scanSource) {
+      const token = state.tokens.slice(before).find(item => item.type === tokenType);
+      if (token) token.meta = { ...object(token.meta), start, end: state.pos };
+    }
+    return matched;
+  });
+}
+trackInline('image', 'image');
+trackInline('backticks', 'code_inline');
+
+markdown.core.ruler.before('strip_references', 'reference_positions', state => {
+  if (state.env.scanSource) state.env.sourceDefinitions = state.tokens.filter(token => token.type === 'reference_definition');
+});
+
+export interface SourceSpan { start: number; end: number }
+interface MarkdownImage extends SourceSpan { url: string; caption?: string }
+export function markdownSource(source: string): {
+  images: MarkdownImage[]; code: SourceSpan[]; imageDefinitions: (SourceSpan & { sharedUrl?: string })[];
+} {
+  const result: ReturnType<typeof markdownSource> = { images: [], code: [], imageDefinitions: [] };
+  const env: { scanSource: true; sourceDefinitions?: Token[]; references?: Record<string, { href: string; title: string }> } = { scanSource: true };
+  const tokens = markdown.parse(source, env);
+  const offsets = [0];
+  for (const match of source.matchAll(/\r\n|\r|\n/g)) offsets.push(match.index + match[0].length);
+  const lines = source.split(/\r\n|\r|\n/);
+  const images = new Set<string>();
+  const links = new Set<string>();
+  const definitions = new Map<string, SourceSpan[]>();
+  let tableRow: number | undefined;
+  let tableColumn = 0;
+  for (const token of [...tokens, ...(env.sourceDefinitions ?? [])]) {
+    if (token.type === 'tr_open') {
+      tableRow = token.map?.[0];
+      tableColumn = 0;
+    } else if (token.type === 'tr_close') {
+      tableRow = undefined;
+    }
+    if (token.map) {
+      const { 0: startLine, 1: endLine } = token.map;
+      const span = { start: offsets[startLine] ?? source.length, end: offsets[endLine] ?? source.length };
+      if (['fence', 'code_block', 'math_block_source', 'table_source'].includes(token.type)) result.code.push(span);
+      const label = text(object(token.meta)?.label);
+      if (token.type === 'reference_definition' && label) {
+        const entries = definitions.get(label) ?? [];
+        entries.push(span);
+        definitions.set(label, entries);
+      }
+    }
+    if (token.type !== 'inline' || !token.children) continue;
+    const row = token.map?.[0] ?? tableRow;
+    if (row === undefined) continue;
+
+    const columns: { start: number; end: number; offset: number; escapes: number[] }[] = [];
+    let cursor = 0;
+    for (const [index, line] of token.content.split('\n').entries()) {
+      const raw = lines[row + index] ?? '';
+      const from = tableRow === row ? tableColumn : 0;
+      const escapes: number[] = [];
+      let searchable = raw.slice(from);
+      let column = searchable.indexOf(line);
+      if (column < 0 && tableRow === row) {
+        searchable = searchable.replace(/\\(?=\|)/g, (_match, position: number) => {
+          escapes.push(position - escapes.length);
+          return '';
+        });
+        column = searchable.indexOf(line);
+      }
+      if (column < 0) break;
+      const offset = (offsets[row + index] ?? 0) + from + column;
+      columns.push({ start: cursor, end: cursor + line.length, offset,
+        escapes: escapes.filter(position => position >= column).map(position => position - column) });
+      cursor += line.length + 1;
+      if (tableRow === row) {
+        tableColumn += column + line.length + escapes.filter(position => position < column + line.length).length;
+      }
+    }
+    function sourceOffset(position: number): number | undefined {
+      const line = columns.find(line => position >= line.start && position <= line.end);
+      if (!line) return;
+      const relative = position - line.start;
+      return line.offset + relative + line.escapes.filter(escape => escape < relative).length;
+    }
+    for (const inner of token.children) {
+      const meta = object(inner.meta);
+      const label = text(meta?.label);
+      if (inner.type === 'link_open' && label) links.add(label);
+      if (!meta || !whole(meta.start) || !whole(meta.end)) continue;
+      const start = sourceOffset(meta.start);
+      const end = sourceOffset(meta.end);
+      if (start === undefined || end === undefined || start >= end) continue;
+      if (inner.type === 'code_inline' || inner.type === 'math_source') result.code.push({ start, end });
+      if (inner.type !== 'image' || source.slice(start, start + 2) !== '![') continue;
+      if (label) images.add(label);
+      const caption = [markdown.renderer.renderInlineAsText(inner.children ?? [], markdown.options, {}),
+        inner.attrGet('title')].filter(Boolean).join(' · ');
+      result.images.push({ start, end, url: String(inner.attrGet('src') ?? ''), ...(caption ? { caption } : {}) });
+    }
+  }
+  for (const label of images) {
+    const sharedUrl = links.has(label) ? env.references?.[label]?.href : undefined;
+    for (const span of definitions.get(label) ?? []) {
+      result.imageDefinitions.push({ ...span, ...(sharedUrl ? { sharedUrl } : {}) });
+    }
+  }
+  return result;
+}
+
 function literalImage(token?: Token): string {
   const label = inlineText(token?.children ?? []) || token?.content || 'image';
   const destination = token?.attrGet('src') ?? '';
   const title = token?.attrGet('title');
   return '[Image: ' + label + ' (' + destination + ')' + (title ? ' "' + title + '"' : '') + ']';
 }
-markdown.renderer.rules.image = (tokens, index) => escape(literalImage(tokens[index]));
+markdown.renderer.rules.image = (tokens, index, options, env, renderer) => {
+  const token = tokens[index];
+  const path = String(token?.attrGet('src') ?? '');
+  if (token && env?.localImages instanceof Set && env.localImages.has(path) && imagePath(path)) {
+    token.attrSet('alt', token.content || 'Image');
+    return renderer.renderToken(tokens, index, options);
+  }
+  return escape(literalImage(token));
+};
 
-function inlineText(tokens: Token[]): string {
+function inlineText(tokens: Token[], localImages?: Set<string>): string {
   let result = '';
   const links: { href: string; title: string | null; start: number }[] = [];
   for (const token of tokens) {
@@ -146,7 +279,8 @@ function inlineText(tokens: Token[]): string {
         break;
       }
       case 'image':
-        result += literalImage(token);
+        const path = String(token.attrGet('src') ?? '');
+        result += localImages?.has(path) ? '[Image: ' + path + ']' : literalImage(token);
         break;
       default:
         result += token.content;
@@ -155,7 +289,7 @@ function inlineText(tokens: Token[]): string {
   return result;
 }
 
-export function plainText(source: string): string {
+export function plainText(source: string, localImages?: Set<string>): string {
   const lines = source.split(/\r\n|\r|\n/);
   const edits: { start: number; end: number; lines: string[] }[] = [];
   const tokens = markdown.parse(source, {});
@@ -171,7 +305,7 @@ export function plainText(source: string): string {
         const cell = tokens[index];
         if (cell?.type === 'table_close') break;
         if (cell?.type === 'tr_open') cells = [];
-        if (cell?.type === 'inline') cells.push(inlineText(cell.children ?? []));
+        if (cell?.type === 'inline') cells.push(inlineText(cell.children ?? [], localImages));
         if (cell?.type === 'tr_close') {
           columns ||= cells.length;
           rows.push('| ' + cells.join(' | ') + ' |');
@@ -192,7 +326,7 @@ export function plainText(source: string): string {
       edits.push({ start, end, lines: body });
     } else if (token.type === 'inline' && token.children) {
       const original = token.content.split('\n');
-      const converted = inlineText(token.children).split('\n');
+      const converted = inlineText(token.children, localImages).split('\n');
       const replacement = lines.slice(start, end);
       const heading = tokens[index - 1]?.type === 'heading_open';
       if (original.length !== converted.length) continue;
@@ -221,6 +355,25 @@ export function plainText(source: string): string {
   }
   for (; offset < lines.length; offset++) output.push(lines[offset] ?? '');
   return output.join('\n');
+}
+
+function safeMarkdown(source: string, localImages: Set<string>, preserveLiteral: boolean): string {
+  const automaticAsset = /<(?:img|image|source|input|video|audio|object|embed|iframe|link)\b[^<>]*>/gi;
+  if (!source.includes('![') && !automaticAsset.test(source)) return source;
+  const { code, images } = markdownSource(source);
+  const original = source;
+  for (const image of images.toReversed()) {
+    if (!localImages.has(image.url)) {
+      const replacement = preserveLiteral ? '\\' + source.slice(image.start, image.end)
+        : '[Image unavailable]' + (image.caption ? ' (' + markdownLiteral(image.caption) + ')' : '');
+      source = source.slice(0, image.start) + replacement + source.slice(image.end);
+    }
+  }
+  automaticAsset.lastIndex = 0;
+  // Recompute literal offsets only if the neutralization above moved any tags.
+  const literal = source === original ? code : markdownSource(source).code;
+  return source.replace(automaticAsset, (tag: string, start: number) =>
+    literal.some(range => start >= range.start && start < range.end) ? tag : '&lt;' + tag.slice(1));
 }
 
 function closeMarkdown(source: string): string {
@@ -259,29 +412,31 @@ function roleLabel(message: Message): string {
   return message.role === 'user' ? 'User' : 'ChatGPT';
 }
 
-function messageBody(parts: Part[], format: 'txt' | 'md' | 'html'): string {
+function markdownLiteral(value: string): string {
+  return value.replace(/[!\[\]*_<>|~`\\]/g, '\\$&').replace(/[\r\n]+/g, ' ');
+}
+
+function messageBody(message: Message, format: 'txt' | 'md' | 'html'): string {
   const blocks: string[] = [];
-  let texts: string[] = [];
+  let source = '';
+  const localImages = new Set<string>();
   function flush() {
-    if (!texts.length) return;
-    const source = texts.join('\n\n');
-    blocks.push(format === 'html' ? markdown.render(source) : format === 'txt' ? plainText(source) : closeMarkdown(source));
-    texts = [];
+    if (!source) return;
+    blocks.push(format === 'html' ? markdown.render(source, { localImages })
+      : format === 'txt' ? plainText(source, localImages) : closeMarkdown(safeMarkdown(source, localImages, message.role === 'user')));
+    source = '';
   }
-  for (const part of parts) {
+  for (const part of message.parts) {
+    if (!part.join) flush();
     if (part.type === 'text') {
-      texts.push(part.text);
-      continue;
-    }
-    flush();
-    if (part.type === 'image') {
+      source += part.literal ? markdownLiteral(part.text) : part.text;
+    } else if (part.type === 'image') {
       if (!imagePath(part.path)) throw new ExportError('file');
-      if (format === 'html') blocks.push('<p><img alt="Conversation image" src="' + part.path + '"></p>');
-      else if (format === 'md') blocks.push('![Image](' + part.path + ')');
-      else blocks.push('[Image: ' + part.path + ']');
+      localImages.add(part.path);
+      source += '![Image](' + part.path + ')';
     } else {
       const content = marker(part);
-      blocks.push(format === 'html' ? '<p class="marker">' + escape(content) + '</p>' : content);
+      source += part.join || format === 'html' ? '\\' + content : content;
     }
   }
   flush();
@@ -296,7 +451,7 @@ h1,h2,h3{line-height:1.25}section{border-top:1px solid #e4e4e7;padding:1rem 0}
 section>h2:first-child{font-size:1.1rem}pre{overflow:auto;white-space:pre;background:#f4f4f5;padding:1rem}
 code{font-family:ui-monospace,monospace}table{border-collapse:collapse}th,td{border:1px solid #d4d4d8;padding:.35rem .65rem}
 blockquote{margin-inline:0;border-inline-start:3px solid #d4d4d8;padding-inline-start:1rem}
-img{display:block;max-width:100%;height:auto}.math{white-space:pre-wrap}.marker{color:#52525b}
+img{max-width:100%;height:auto}.math{white-space:pre-wrap}.marker{color:#52525b}
 `.trim();
 
 export async function formatDocument(
@@ -310,7 +465,7 @@ export async function formatDocument(
     for (const exchange of conversation.exchanges) {
       if (index % 64 === 0) await yieldToBrowser(signal);
       if (index++) chunks.push(',\n');
-      chunks.push('    ' + JSON.stringify(exchange, null, 2).replaceAll('\n', '\n    '));
+      chunks.push('    ' + JSON.stringify(exchange, (key, value) => key === 'join' || key === 'literal' ? undefined : value, 2).replaceAll('\n', '\n    '));
     }
     chunks.push('\n  ]\n}\n');
   } else if (format === 'html') {
@@ -329,7 +484,7 @@ export async function formatDocument(
     for (const message of messages(conversation)) {
       if (index++ % 32 === 0) await yieldToBrowser(signal);
       const safe = purifier.sanitize('<section><h2>' + roleLabel(message) + '</h2><div dir="auto">' +
-        messageBody(message.parts, format) + '</div></section>', {
+        messageBody(message, format) + '</div></section>', {
         ALLOWED_TAGS: ['section', 'div', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr',
           'a', 'strong', 'em', 's', 'blockquote', 'pre', 'code', 'ul', 'ol', 'li', 'table', 'thead',
           'tbody', 'tr', 'th', 'td', 'img'],
@@ -345,7 +500,7 @@ export async function formatDocument(
       if (index++) chunks.push(format === 'md' ? '\n\n---\n\n' : '\n\n');
       const label = roleLabel(message);
       chunks.push(format === 'md' ? '## ' + label + '\n\n' : label + ':\n',
-        messageBody(message.parts, format));
+        messageBody(message, format));
     }
     chunks.push('\n');
   }

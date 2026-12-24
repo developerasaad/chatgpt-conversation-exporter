@@ -10,7 +10,7 @@ export const legacy = '/backend-api/conversation/test-conversation';
 export const session = '/api/auth/session';
 export const assetId = 'file_example01';
 export const secondAssetId = 'file_example02';
-export const png = new Uint8Array(readFileSync(new URL('../src/icons/16.png', import.meta.url)));
+export const png = new Uint8Array(readFileSync(new URL('../src/assets/icons/16.png', import.meta.url)));
 export const gif = Uint8Array.from(Buffer.from(
   '47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b', 'hex',
 ));

@@ -3,11 +3,11 @@
 import {
   errorCode, ExportError, failureCode, object, optionsFrom, safeFilename, savedChat, whole,
   type ErrorCode, type Options,
-} from './model.ts';
+} from '../shared/model.ts';
 import {
   active, boundSource, display, fileFrom, jobId, progressFrom, sameSource,
   type BoundSource, type Job, type JobState,
-} from './protocol.ts';
+} from '../shared/protocol.ts';
 
 interface DownloadItem {
   id: number;

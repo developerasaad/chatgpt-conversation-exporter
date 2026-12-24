@@ -1,0 +1,162 @@
+# Copyright (c) 2026 Asaad Khan.
+# Licensed under the project's source-available license. See LICENSE.
+name: Build and release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish release
+        type: boolean
+        default: false
+      tested_commit_sha:
+        description: Full commit SHA manually verified in Chrome (required to publish)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extension-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      filename: ${{ steps.version.outputs.filename }}
+      sha256: ${{ steps.verify.outputs.sha256 }}
+    steps:
+      - name: Validate dispatch
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          TESTED_COMMIT_SHA: ${{ inputs.tested_commit_sha }}
+        run: |
+          if [[ "$GITHUB_REF" != 'refs/heads/main' ]]; then
+            echo '::error::Run this workflow from main.'
+            exit 1
+          fi
+          if [[ "$PUBLISH" == true && "$TESTED_COMMIT_SHA" != "$GITHUB_SHA" ]]; then
+            echo '::error::The tested commit SHA must match the full dispatched SHA.'
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+
+      - name: Validate version and license
+        id: version
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          version=$(node scripts/package.mjs --version)
+          if [[ "$PUBLISH" == true ]]; then
+            if grep -q '^Draft for owner and legal review' LICENSE ||
+               ! grep -Eq '^Effective date: [0-9]{4}-[0-9]{2}-[0-9]{2}$' LICENSE; then
+              echo '::error::Official publication requires the adopted license and its effective date.'
+              exit 1
+            fi
+          fi
+          printf 'version=%s\nfilename=chatgpt-conversation-exporter-%s.zip\n' "$version" "$version" >> "$GITHUB_OUTPUT"
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run package
+
+      - name: Identify verified archive
+        id: verify
+        env:
+          FILENAME: ${{ steps.version.outputs.filename }}
+        run: |
+          sum=$(sha256sum "release/$FILENAME")
+          printf 'sha256=%s\n' "${sum%% *}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.version.outputs.filename }}
+          path: release/${{ steps.version.outputs.filename }}
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Record candidate
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          FILENAME: ${{ steps.version.outputs.filename }}
+        run: |
+          {
+            printf '### Extension candidate %s\n\n' "$VERSION"
+            printf -- '- Commit `%s`\n- Archive `%s`\n' "$GITHUB_SHA" "$FILENAME"
+            printf -- '- Type check, tests, archive validation and artifact upload passed.\n'
+            printf -- '- Browser verification is performed by the maintainer.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: build
+    if: inputs.publish && github.ref == 'refs/heads/main' && inputs.tested_commit_sha == github.sha
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.filename }}
+          path: candidate
+
+      - name: Verify, tag and publish the candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          FILENAME: ${{ needs.build.outputs.filename }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+          TESTED_COMMIT_SHA: ${{ inputs.tested_commit_sha }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          commit="$GITHUB_SHA"
+          tag="v$VERSION"
+          ref="refs/tags/$tag"
+          title="ChatGPT Conversation Exporter $tag"
+          asset="candidate/$FILENAME"
+          if [[ "$GITHUB_REF" != 'refs/heads/main' || "$TESTED_COMMIT_SHA" != "$commit" ||
+                "$FILENAME" != "chatgpt-conversation-exporter-$VERSION.zip" ]]; then
+            echo '::error::The verified commit does not match the publication request.'
+            exit 1
+          fi
+          printf '%s  %s\n' "$SHA256" "$asset" | sha256sum --strict --check
+          size=$(stat --format='%s' "$asset")
+
+          refs=$(gh api "repos/$repo/git/matching-refs/tags/$tag")
+          releases=$(gh api --paginate --slurp "repos/$repo/releases?per_page=100")
+          if ! jq -e --arg ref "$ref" 'type == "array" and all(.[]; (.ref | type == "string") and .ref != $ref)' <<< "$refs" >/dev/null; then
+            echo "::error::Tag $tag already exists or the tag response is invalid."
+            exit 1
+          fi
+          if ! jq -e --arg tag "$tag" 'type == "array" and length > 0 and all(.[]; type == "array") and all(.[][]; (.tag_name | type == "string") and .tag_name != $tag)' <<< "$releases" >/dev/null; then
+            echo "::error::A release or draft for $tag already exists or the release response is invalid."
+            exit 1
+          fi
+
+          trap 'echo "::error::Publication of $tag failed. Check the repository for a tag or draft before taking further action."' ERR
+          created=$(gh api --method POST "repos/$repo/git/refs" -f "ref=$ref" -f "sha=$commit")
+          jq -e --arg ref "$ref" --arg commit "$commit" '.ref == $ref and .object.sha == $commit' <<< "$created" >/dev/null
+          gh release create "$tag" "$asset" --repo "$repo" --title "$title" --target "$commit" --verify-tag --generate-notes
+
+          published=$(gh api "repos/$repo/releases/tags/$tag")
+          jq -e --arg tag "$tag" --arg title "$title" --arg asset "$FILENAME" --arg digest "sha256:$SHA256" --argjson size "$size" '
+              .tag_name == $tag and .name == $title and .draft == false and .prerelease == false and
+              (.assets | length) == 1 and
+              (.assets[0] | .name == $asset and .size == $size and .state == "uploaded" and .digest == $digest)
+            ' <<< "$published" >/dev/null
+          tagged=$(gh api "repos/$repo/git/ref/tags/$tag")
+          jq -e --arg ref "$ref" --arg commit "$commit" '.ref == $ref and .object.sha == $commit' <<< "$tagged" >/dev/null
+          printf 'Published %s with verified asset `%s`.\n' "$title" "$FILENAME" >> "$GITHUB_STEP_SUMMARY"

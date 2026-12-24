@@ -24,23 +24,31 @@ main {
   /* Fit the space Chrome grants without changing the body's preferred size. */
   position: fixed;
   inset: 0;
+  overflow: clip;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   gap: 20px;
   padding: 20px;
 }
-.state-content {
-  min-width: 0;
-  min-height: 0;
+#state-content {
+  min-inline-size: 0;
+  min-block-size: 0;
   overflow: hidden auto;
   scrollbar-width: thin;
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
   padding: 4px;
   margin: -4px;
 }
-footer { display: grid; gap: 8px; grid-template-rows: 42px 18px; }
+footer {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 42px 18px;
+}
 #loading { color: var(--secondary); font-size: 13px; }
 @media (max-height: 250px) {
   main { padding-block: 12px; gap: 10px; }
@@ -48,11 +56,22 @@ footer { display: grid; gap: 8px; grid-template-rows: 42px 18px; }
 @media (max-width: 300px) {
   main { padding-inline: 12px; }
 }
+@media (max-width: 240px) {
+  footer { grid-template-rows: 42px 36px; }
+}
+@media (max-width: 210px) {
+  #job-heading { min-block-size: 2lh; }
+}
 h1 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 18px; font-weight: 650; }
 h1 img { flex: none; }
 h2 { margin: 0; font-size: 15px; font-weight: 650; }
 p { margin: 0; }
-form, section { display: grid; gap: 20px; align-content: start; }
+form, section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+  align-content: start;
+}
 form { gap: 16px; }
 fieldset { border: 0; margin: 0; min-width: 0; padding: 0; }
 legend, .field > label { font-size: 13px; font-weight: 600; padding: 0; margin-bottom: 7px; }
@@ -83,18 +102,19 @@ select { cursor: pointer; min-width: 0; }
 .checkbox { display: flex; align-items: center; gap: 6px; min-height: 24px; font-size: 13px; cursor: pointer; }
 .checkbox input { flex: none; width: 16px; height: 16px; accent-color: #18181b; margin: 0; cursor: pointer; }
 button {
-  width: 100%; min-height: 42px; padding: 8px 12px; border: 1px solid transparent; border-radius: 8px;
-  background: #18181b; color: #fff; font: inherit; font-weight: 600; cursor: pointer;
+  width: 100%; height: 100%; min-width: 0; padding: 0 12px; border: 1px solid transparent; border-radius: 8px;
+  background: #18181b; color: #fff; font: inherit; font-weight: 600; line-height: 1.4;
+  overflow-wrap: anywhere; cursor: pointer;
   transition: background-color 120ms, border-color 120ms;
 }
-button:hover:not(:disabled) { background: #3f3f46; }
+button:hover:not(:disabled, [aria-disabled="true"]) { background: #3f3f46; }
 button.secondary { background: #fff; color: #18181b; border-color: var(--border); }
-button.secondary:hover:not(:disabled) { background: var(--surface); }
-button:disabled { background: var(--surface); color: #71717a; cursor: default; }
-.hint { text-align: center; }
+button.secondary:hover:not(:disabled, [aria-disabled="true"]) { background: var(--surface); }
+button:is(:disabled, [aria-disabled="true"]) { background: var(--surface); color: #71717a; cursor: default; }
+.hint { text-align: center; overflow-wrap: anywhere; }
 .hint, .error, #job-detail, #retry-detail, #file-counts, #warnings { font-size: 12px; }
 .hint, #job-detail, #retry-detail, #file-counts { color: var(--secondary); }
-#job-detail { margin-top: 5px; min-height: 2.9em; }
+#job-detail { margin-block-start: 5px; min-block-size: 2lh; }
 .error, [data-tone="failed"] h2 { color: var(--error); }
 [data-tone="completed"] h2 { color: var(--success); }
 [data-tone="warnings"] h2, #warnings { color: var(--warning); }

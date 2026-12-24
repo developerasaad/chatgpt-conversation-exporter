@@ -14,7 +14,7 @@ Licensed under the project's source-available license. See LICENSE.
   <main>
     <h1><img src="../assets/icons/32.png" alt="" width="20" height="20">Chat Exporter</h1>
 
-    <div class="state-content">
+    <div id="state-content">
       <p id="loading" role="status">Loading export options…</p>
       <form id="configuration" novalidate hidden>
         <fieldset>
@@ -60,11 +60,11 @@ Licensed under the project's source-available license. See LICENSE.
         </div>
         <progress id="progress" aria-label="Export progress" hidden></progress>
         <p id="retry-detail" role="status" hidden></p>
-        <ul id="warnings" hidden></ul>
         <div id="file-summary" hidden>
           <strong id="filename"></strong>
           <p id="file-counts"></p>
         </div>
+        <ul id="warnings" hidden></ul>
         <p id="action-error" class="error" role="status" hidden></p>
       </section>
     </div>

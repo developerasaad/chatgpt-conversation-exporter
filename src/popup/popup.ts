@@ -5,7 +5,7 @@ import {
   type FileSelection, type Options,
 } from '../shared/model.ts';
 import {
-  active, display, jobKey, preferencesKey, storedJob, type DisplayJob, type RequestProgress,
+  active, display, jobKey, preferencesKey, storedJob, type DisplayJob, type FileInfo, type RequestProgress,
 } from '../shared/protocol.ts';
 
 function get<T extends HTMLElement>(id: string, type: { new(): T }): T {
@@ -21,6 +21,7 @@ const attachments = get('attachments', HTMLInputElement);
 const generated = get('generated', HTMLInputElement);
 const web = get('web', HTMLInputElement);
 const fileControls = { attachments, generated, web };
+const content = get('state-content', HTMLDivElement);
 const loading = get('loading', HTMLParagraphElement);
 const action = get('action', HTMLButtonElement);
 const formError = get('form-error', HTMLParagraphElement);
@@ -42,9 +43,18 @@ let pending = false;
 let formFailure = '';
 let ready = false;
 
-function setText(element: HTMLElement, value: string) {
+function setHidden(element: HTMLElement, hidden: boolean): void {
+  if (element.hidden !== hidden) element.hidden = hidden;
+}
+
+function setText(element: HTMLElement, value: string): void {
   if (element.textContent !== value) element.textContent = value;
-  element.hidden = !value;
+  setHidden(element, !value);
+}
+
+function setActionBusy(busy: boolean): void {
+  const value = String(busy);
+  if (action.getAttribute('aria-disabled') !== value) action.setAttribute('aria-disabled', value);
 }
 
 function selectedFiles(): FileSelection {
@@ -68,7 +78,9 @@ function formState(): void {
   const message = !ready ? '' : !supported ? errors.unsupported
     : !validCustom ? 'Enter a positive whole number of exchanges.' : formFailure;
   setText(formError, message);
-  action.disabled = !ready || pending || !supported || !validCustom;
+  const disabled = !ready || !supported || !validCustom;
+  if (action.disabled !== disabled) action.disabled = disabled;
+  setActionBusy(pending);
   setText(fileHint, includesFiles(selectedFiles()) ? 'Downloads a ZIP when files are saved.' :
     'Downloads a ' + String(new FormData(form).get('format')).toUpperCase() + ' file.');
 }
@@ -128,29 +140,74 @@ function requestText(request?: RequestProgress): string {
   return label + ' request, attempt ' + request.attempt + '.';
 }
 
+function renderResult(file?: FileInfo): void {
+  setHidden(summary, !file);
+  const notes: string[] = [];
+  if (file) {
+    setText(name, file.name);
+    setText(counts, [sizeText(file.size), countText(file.exchanges, 'exchange'),
+      countText(file.messages, 'message'), countText(file.files, 'file')].join(' · '));
+    const { missing, oversized, unsupported, placement, preview, rendition } = file.warnings;
+    if (missing > oversized) notes.push(countText(missing - oversized, 'file') + ' unavailable.');
+    if (oversized) notes.push(countText(oversized, 'file') + ' exceeded the 64 MiB limit.');
+    if (unsupported) notes.push(countText(unsupported, 'content part') + ' marked as unsupported.');
+    if (rendition) notes.push(countText(rendition, 'image') + ' saved from an available full rendition.');
+    if (preview) notes.push(countText(preview, 'image') + ' saved from a displayed preview.');
+    if (placement) notes.push(countText(placement, 'file reference') +
+      ' shown at the message boundary because the exact position was unknown.');
+  }
+  if (warningsList.children.length !== notes.length ||
+      notes.some((note, index) => warningsList.children[index]?.textContent !== note)) {
+    warningsList.replaceChildren(...notes.map(note => {
+      const item = document.createElement('li');
+      item.textContent = note;
+      return item;
+    }));
+  }
+  setHidden(warningsList, !notes.length);
+}
+
+function sameView(previous?: DisplayJob, next?: DisplayJob): boolean {
+  const before = previous?.state;
+  const after = next?.state;
+  if (previous?.id !== next?.id || before?.stage !== after?.stage) return false;
+  if (before?.stage === 'formatting' && after?.stage === 'formatting') {
+    return before.packaging === after.packaging && before.checking === after.checking;
+  }
+  if (before?.stage === 'downloading' && after?.stage === 'downloading') {
+    return before.cancelling === after.cancelling;
+  }
+  return true;
+}
+
 function show(next?: DisplayJob): void {
+  const changed = !sameView(job, next);
   job = next;
-  panel.hidden = !job;
-  form.hidden = Boolean(job);
-  if (!job) {
-    action.type = 'submit';
+  setHidden(panel, !job);
+  setHidden(form, Boolean(job));
+  if (changed) {
+    content.scrollTop = 0;
+    setText(actionError, '');
+  }
+  const state = job?.state;
+  renderResult(state?.stage === 'completed' || state?.stage === 'warnings' ? job?.file : undefined);
+  if (!state) {
+    if (action.type !== 'submit') action.type = 'submit';
     action.classList.remove('secondary');
     setText(action, 'Export conversation');
     formState();
     return;
   }
-  action.type = 'button';
+  if (action.type !== 'button') action.type = 'button';
   setText(fileHint, '');
-  const state = job.state;
-  panel.dataset.tone = state.stage;
+  if (panel.dataset.tone !== state.stage) panel.dataset.tone = state.stage;
   const running = active(state);
-  progress.hidden = !running;
+  setHidden(progress, !running);
   if (state.stage !== 'files' && progress.hasAttribute('value')) progress.removeAttribute('value');
-  action.disabled = pending || state.stage === 'downloading' && state.cancelling === true;
+  if (action.disabled) action.disabled = false;
+  setActionBusy(pending || state.stage === 'downloading' && state.cancelling === true);
   action.classList.toggle('secondary', running);
   setText(action, running ? 'Cancel' : state.stage === 'failed' || state.stage === 'cancelled' ? 'Try again' : 'Done');
-  warningsList.hidden = true;
-  summary.hidden = running || !job.file || state.stage !== 'completed' && state.stage !== 'warnings';
 
   let label: string;
   let description = '';
@@ -179,7 +236,10 @@ function show(next?: DisplayJob): void {
       description = 'Waiting for Chrome to finish.';
       break;
     case 'completed': label = 'Download complete'; break;
-    case 'warnings': label = 'Download complete with warnings'; break;
+    case 'warnings':
+      label = 'Download complete';
+      description = 'See warnings below.';
+      break;
     case 'cancelled': label = 'Export cancelled'; break;
     case 'failed':
       label = 'Export failed';
@@ -189,29 +249,6 @@ function show(next?: DisplayJob): void {
   setText(heading, label);
   setText(retryDetail, retry);
   if (detail.textContent !== description) detail.textContent = description;
-  const file = job.file;
-  if (!summary.hidden && file) {
-    setText(name, file.name);
-    setText(counts, [sizeText(file.size), countText(file.exchanges, 'exchange'),
-      countText(file.messages, 'message'), countText(file.files, 'file')].join(' · '));
-    const { missing, oversized, unsupported, placement, preview, rendition } = file.warnings;
-    const notes = [
-      missing > oversized ? countText(missing - oversized, 'file') + ' unavailable.' : '',
-      oversized ? countText(oversized, 'file') + ' exceeded the 64 MiB limit.' : '',
-      unsupported ? countText(unsupported, 'content part') + ' marked as unsupported.' : '',
-      rendition ? countText(rendition, 'image') + ' saved from an available full rendition.' : '',
-      preview ? countText(preview, 'image') + ' saved from a displayed preview.' : '',
-      placement ? countText(placement, 'file reference') + ' shown at the message boundary because the exact position was unknown.' : '',
-    ].filter(Boolean);
-    if (Array.from(warningsList.children, item => item.textContent).join('\n') !== notes.join('\n')) {
-      warningsList.replaceChildren(...notes.map(note => {
-        const item = document.createElement('li');
-        item.textContent = note;
-        return item;
-      }));
-    }
-    warningsList.hidden = !notes.length;
-  }
 }
 
 form.addEventListener('submit', event => {
@@ -230,15 +267,17 @@ form.addEventListener('submit', event => {
 });
 
 action.addEventListener('click', () => {
-  if (!job || pending) return;
-  const id = job.id;
+  if (!job || pending || job.state.stage === 'downloading' && job.state.cancelling) return;
+  const requestedJob = job;
   setText(actionError, '');
   pending = true;
-  action.disabled = true;
-  void send(active(job.state) ? 'cancel' : 'dismiss', { id }).then(response => {
+  setActionBusy(true);
+  void send(active(requestedJob.state) ? 'cancel' : 'dismiss', { id: requestedJob.id }).then(response => {
     pending = false;
     show(job);
-    if (errorCode(response.error)) setText(actionError, errors[response.error]);
+    if (sameView(requestedJob, job) && errorCode(response.error)) {
+      setText(actionError, errors[response.error]);
+    }
   });
 });
 
@@ -250,8 +289,10 @@ async function readJob(revision: number): Promise<void> {
 
 chrome.storage.session.onChanged.addListener(changes => {
   if (changes[jobKey]) {
-    storageRevision++;
-    if (ready) void readJob(storageRevision).catch(() => setText(actionError, errors.interrupted));
+    const revision = ++storageRevision;
+    if (ready) void readJob(revision).catch(() => {
+      if (revision === storageRevision) setText(actionError, errors.interrupted);
+    });
   }
 });
 

@@ -447,7 +447,7 @@ test('browser rejection and interruption fail the job and clean up resources', a
   }
 });
 
-test('popup restores a running job before showing configuration and keeps the same action through completion', async () => {
+test('popup restores a running job and renders final stages, outcomes and repeated updates in place', async () => {
   const { build } = await import('esbuild');
   const { readFile } = await import('node:fs/promises');
   const { JSDOM } = await import('jsdom');
@@ -461,6 +461,7 @@ test('popup restores a running job before showing configuration and keeps the sa
   try {
     const wait = () => new Promise(resolve => setImmediate(resolve));
     const initial = deferred();
+    const cancellation = deferred();
     const requests = [];
     let onChange;
     let stored = { schema: 2, id, source, state: { stage: 'files', done: 2, total: 5 } };
@@ -478,6 +479,7 @@ test('popup restores a running job before showing configuration and keeps the sa
       runtime: { async sendMessage(message) {
         requests.push(message);
         if (message.kind === 'status') await initial.promise;
+        if (message.kind === 'cancel') return cancellation.promise;
         if (message.kind === 'dismiss') {
           stored = undefined;
           onChange({ exportJob: {} });
@@ -488,6 +490,20 @@ test('popup restores a running job before showing configuration and keeps the sa
     dom.window.eval(bundle.text);
     const element = id => dom.window.document.getElementById(id);
     const action = element('action');
+    const content = element('state-content');
+    const warnings = element('warnings');
+    const summary = element('file-summary');
+    const progress = element('progress');
+    const shell = ['main', 'main > h1', '#state-content', 'footer', '#action', '#job-status', '#progress']
+      .map(selector => [selector, dom.window.document.querySelector(selector)]);
+    async function render(state, info) {
+      stored = { schema: 2, id, source, state, ...(info ? { file: info } : {}) };
+      onChange({ exportJob: {} });
+      await wait();
+      for (const [selector, node] of shell) assert.equal(dom.window.document.querySelector(selector), node);
+      assert.equal(element('configuration').hidden, true);
+      assert.equal(element('job').hidden, false);
+    }
     assert.equal(element('configuration').hidden, true);
     assert.equal(element('loading').hidden, false);
     initial.resolve();
@@ -525,10 +541,31 @@ test('popup restores a running job before showing configuration and keeps the sa
       return element('retry-detail').textContent;
     }
 
-    stored = { ...stored, state: { stage: 'completed' }, file };
-    onChange({ exportJob: {} });
-    await wait();
-    assert.equal(element('action'), action);
+    for (const [state, title] of [
+      [{ stage: 'formatting' }, 'Formatting document'],
+      [{ stage: 'formatting', packaging: true }, 'Packaging ZIP'],
+      [{ stage: 'formatting', checking: true, request: { kind: 'check', attempt: 2 } }, 'Checking for changes'],
+      [{ stage: 'downloading', url: objectUrl }, 'Downloading'],
+    ]) {
+      await render(state, state.stage === 'downloading' ? file : undefined);
+      assert.equal(element('job-heading').textContent, title);
+      assert.equal(progress.hidden, false);
+      assert.equal(progress.hasAttribute('value'), false);
+      assert.equal(summary.hidden, true);
+      assert.equal(warnings.hidden, true);
+      assert.equal(action.textContent, 'Cancel');
+      assert.equal(dom.window.document.activeElement, action);
+      if (state.checking) assert.match(element('retry-detail').textContent, /Source check request, attempt 2/);
+    }
+    assert.equal(element('retry-detail').hidden, true);
+    assert.equal(element('job-detail').textContent, 'Waiting for Chrome to finish.');
+    await render({ stage: 'completed' }, file);
+    assert.equal(element('job-heading').textContent, 'Download complete');
+    assert.equal(element('job-detail').textContent, '');
+    assert.equal(progress.hidden, true);
+    assert.equal(summary.hidden, false);
+    assert.equal(warnings.hidden, true);
+    assert.equal(element('filename').textContent, file.name);
     assert.equal(action.textContent, 'Done');
     action.click();
     await wait();
@@ -541,6 +578,79 @@ test('popup restores a running job before showing configuration and keeps the sa
     assert.equal(element('generated').checked, true);
     assert.equal(element('web').checked, true);
     assert.match(element('file-hint').textContent, /ZIP/);
+
+    const warnedFile = { ...file, name: 'Research-'.repeat(15) + 'archive.zip', files: 2,
+      warnings: { ...file.warnings, missing: 2, oversized: 1, preview: 1, placement: 1 },
+    };
+    for (const state of [
+      { stage: 'validating' }, { stage: 'retrieving', pages: 2, records: 40 }, { stage: 'processing' },
+      { stage: 'formatting' }, { stage: 'formatting', packaging: true }, { stage: 'formatting', checking: true },
+      { stage: 'downloading', url: objectUrl },
+    ]) {
+      await render(state, state.stage === 'downloading' ? warnedFile : undefined);
+      assert.equal(progress.hidden, false);
+      assert.equal(summary.hidden, true);
+    }
+    action.focus();
+    action.click();
+    action.click();
+    assert.equal(requests.filter(request => request.kind === 'cancel').length, 1);
+    assert.equal(action.getAttribute('aria-disabled'), 'true');
+    assert.equal(action.disabled, false);
+    assert.equal(dom.window.document.activeElement, action);
+    await render({ stage: 'downloading', url: objectUrl, cancelling: true }, warnedFile);
+    assert.equal(element('job-heading').textContent, 'Cancelling download');
+    await render({ stage: 'warnings' }, warnedFile);
+    cancellation.resolve({ ok: false, error: 'interrupted' });
+    await wait();
+    assert.equal(element('job-heading').textContent, 'Download complete');
+    assert.equal(element('job-detail').textContent, 'See warnings below.');
+    assert.equal(element('action-error').hidden, true);
+    assert.equal(action.textContent, 'Done');
+    assert.equal(action.getAttribute('aria-disabled'), 'false');
+    assert.equal(progress.hidden, true);
+    assert.equal(summary.hidden, false);
+    assert.equal(summary.nextElementSibling, warnings);
+    assert.equal(element('filename').textContent, warnedFile.name);
+    assert.equal(warnings.hidden, false);
+    assert.equal(warnings.children.length, 4);
+
+    const mutations = [];
+    const observer = new dom.window.MutationObserver(records => mutations.push(...records));
+    for (const node of [progress, summary, warnings]) {
+      observer.observe(node, { attributes: true, childList: true, subtree: true });
+    }
+    content.scrollTop = 50;
+    await render({ stage: 'warnings' }, structuredClone(warnedFile));
+    assert.deepEqual(mutations, []);
+    assert.equal(content.scrollTop, 50);
+    assert.equal(dom.window.document.activeElement, action);
+    observer.disconnect();
+    action.click();
+    await wait();
+    assert.equal(content.scrollTop, 0);
+    assert.equal(warnings.hidden, true);
+    assert.equal(warnings.children.length, 0);
+    assert.equal(element('configuration').hidden, false);
+
+    for (const [state, title, description] of [
+      [{ stage: 'cancelled' }, 'Export cancelled', ''],
+      [{ stage: 'failed', error: 'download' }, 'Export failed', /Chrome could not finish/],
+    ]) {
+      await render(state);
+      assert.equal(element('job-heading').textContent, title);
+      if (description) assert.match(element('job-detail').textContent, description);
+      else assert.equal(element('job-detail').textContent, '');
+      assert.equal(progress.hidden, true);
+      assert.equal(summary.hidden, true);
+      assert.equal(warnings.hidden, true);
+      assert.equal(action.textContent, 'Try again');
+      action.click();
+      await wait();
+      assert.equal(element('configuration').hidden, false);
+      assert.equal(element('custom').value, '7');
+    }
+
     element('web').click();
     element('generated').click();
     assert.match(element('file-hint').textContent, /TXT/);

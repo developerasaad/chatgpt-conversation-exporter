@@ -5,10 +5,10 @@ import { test } from 'node:test';
 import { createAcquisition } from '../src/conversation/acquisition.ts';
 import { normalize, select } from '../src/conversation/extraction.ts';
 import { exportConversation } from '../src/export/pipeline.ts';
-import { defaults, pause } from '../src/shared/model.ts';
+import { defaults } from '../src/shared/model.ts';
 import {
   assetId, chat, deferred, estuary, json, legacy, page, png, record, root,
-  sandboxMetadata, sandboxRoute, session, signal, simulated, status,
+  sandboxMetadata, sandboxRoute, secondAssetId, session, signal, simulated, status,
 } from './fixtures.mjs';
 
 function acquisition(route, fields = {}) {
@@ -55,6 +55,37 @@ test('latest and sequential 25-turn batches preserve order and an exchange spann
   assert.deepEqual(calls.map(path => path.split('?')[0]), [
     session, root, root + '/messages', root + '/messages', session, root,
   ]);
+});
+
+test('six, twenty and one hundred pages preserve complete ordering and historical unfinished responses', async t => {
+  for (const pages of [6, 20, 100]) {
+    await t.test(String(pages), async () => {
+      const records = Array.from({ length: pages * 49 }, (_, index) =>
+        record('m' + index, index % 2 === 0 ? 'user' : 'assistant', 'line ' + index));
+      const unfinished = ((pages - 6) * 49 | 1) + 2;
+      records[unfinished].status = 'streaming';
+      records[unfinished + 2].status = 'pending';
+      records[unfinished + 2].metadata = { is_visually_hidden_from_conversation: true };
+      const current_node = records.at(-1).id;
+      const { source, calls, counts } = acquisition(request => {
+        const cursor = request.searchParams.get('before');
+        const index = cursor === null ? pages - 1 : Number(cursor);
+        assert.equal(request.searchParams.get('num_turns'), '25');
+        assert.equal(request.pathname, cursor === null ? root : root + '/messages');
+        return json(page(records.slice(index * 49, (index + 1) * 49), index > 0,
+          index > 0 ? String(index - 1) : null, { current_node, conversation_id: chat.id }));
+      });
+      const normalized = await normalize(await source.load(), signal());
+      assert.deepEqual(normalized.exchanges.flatMap(({ user, assistants }) =>
+        [user, ...assistants].map(message => message.parts[0].text)),
+      records.filter(record => !record.metadata?.is_visually_hidden_from_conversation)
+        .map(record => record.content.parts[0]));
+      assert.deepEqual(normalized.exchanges[24].assistants.map(message => message.parts[0].text), ['line 49']);
+      assert.deepEqual(counts, Array.from({ length: pages }, (_, index) => [index + 1, (index + 1) * 49]));
+      await source.verify();
+      assert.equal(calls.length, pages + 3);
+    });
+  }
 });
 
 test('fallback only uses response shape and 404/405 conditions, with title from the applicable page', async () => {
@@ -130,6 +161,15 @@ test('pagination refuses unknown status, wrong latest page, empty pages, stalled
   }
 });
 
+test('a conflicting overlapping record fails before the older page is counted', async () => {
+  const first = page([record('overlap', 'assistant', 'Original')], true, 'before-overlap');
+  const older = page([record('question', 'user', 'Question'), record('overlap', 'assistant', 'Conflict')]);
+  const { source, calls, counts } = acquisition(request => json(request.searchParams.has('before') ? older : first));
+  await assert.rejects(source.load(), kind('history'));
+  assert.equal(calls.length, 3);
+  assert.deepEqual(counts, [[1, 1]]);
+});
+
 test('denial, malformed JSON, and malformed messages do not trigger fallback', async t => {
   for (const [name, reply, code] of [
     ['denied', () => status(403), 'denied'],
@@ -179,12 +219,12 @@ test('retry policy respects attempts, transient statuses, Retry-After and the wa
   assert.deepEqual(down.pauses, [2000, 4000]);
 });
 
-test('per-request timeout retries, but cancellation aborts active requests and backoff', async t => {
+test('inactivity retries, but cancellation aborts active requests and backoff', async t => {
   const abortable = signal => new Promise((_, reject) =>
     signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
-  await t.test('timeouts exhaust three attempts', async () => {
-    const { source, pauses, calls } = acquisition((_url, { signal }) => abortable(signal), { timeout: 5 });
-    await assert.rejects(source.load(), kind('timeout'));
+  await t.test('stalls before headers exhaust three attempts', async () => {
+    const { source, pauses, calls } = acquisition((_url, { signal }) => abortable(signal), { inactivity: 5 });
+    await assert.rejects(source.load(), kind('inactivity'));
     assert.equal(calls.length, 4);
     assert.deepEqual(pauses, [2000, 4000]);
   });
@@ -246,6 +286,134 @@ test('changed branch, account, recent content, and active generation prevent han
   });
 });
 
+test('generation checks use the active response boundary across pages and trees', async t => {
+  const prompt = record('prompt', 'user', 'Question');
+  const reasoning = record('reason', 'assistant', 'internal', {
+    channel: 'analysis', status: 'pending', metadata: { is_visually_hidden_from_conversation: true },
+  });
+  const answer = record('answer', 'assistant', 'Saved answer', { status: 'finished_successfully' });
+  await t.test('older page can still belong to the unresolved current response', async () => {
+    const { source } = acquisition(request => json(request.searchParams.has('before')
+      ? page([prompt, reasoning]) : page([record('tool', 'tool', 'internal')], true, 'before-tool')));
+    await assert.rejects(source.load(), kind('modified'));
+  });
+  await t.test('a completed segment that does not end the turn cannot settle remaining work', async () => {
+    const { source } = acquisition(() => json(page([prompt, reasoning, { ...answer, end_turn: false }])));
+    await assert.rejects(source.load(), kind('modified'));
+  });
+  await t.test('a later settled response leaves earlier hidden work and interrupted content historical', async () => {
+    const partial = record('partial', 'assistant', 'Partial answer', {
+      status: 'in_progress', metadata: { finish_details: { type: 'interrupted' } },
+    });
+    const { source } = acquisition(() => json(page([prompt, reasoning, partial, answer])));
+    const result = await normalize(await source.load(), signal());
+    assert.deepEqual(result.exchanges[0].assistants.map(message => message.parts[0].text),
+      ['Partial answer', 'Saved answer']);
+    await source.verify();
+  });
+  await t.test('a saved interruption settles the most recent response', async () => {
+    const partial = record('partial', 'assistant', 'Partial answer', {
+      status: 'streaming', metadata: { finish_details: { type: 'interrupted' } },
+    });
+    const { source } = acquisition(() => json(page([prompt, reasoning, partial])));
+    const result = await normalize(await source.load(), signal());
+    assert.equal(result.exchanges[0].assistants[0].parts[0].text, 'Partial answer');
+  });
+  await t.test('a tree checks the active branch and ignores unfinished sibling branches', async () => {
+    const tree = {
+      current_node: 'final-node',
+      mapping: {
+        prompt: { parent: null, message: prompt },
+        'reason-node': { parent: 'prompt', message: reasoning },
+        'final-node': { parent: 'reason-node', message: answer },
+        inactive: { parent: 'prompt', message: record('inactive', 'assistant', 'Unused', { status: 'streaming' }) },
+      },
+    };
+    const { source } = acquisition(() => json(tree));
+    assert.equal((await normalize(await source.load(), signal())).exchanges[0].assistants[0].parts[0].text,
+      'Saved answer');
+    await source.verify();
+    tree.current_node = 'reason-node';
+    await assert.rejects(source.load(), kind('modified'));
+  });
+});
+
+test('snapshot fields agree where supplied and final verification compares structured content', async t => {
+  const stable = { current_node: 'answer', conversation_id: chat.id, update_time: 20, title: 'Saved' };
+  const question = record('question', 'user', 'Question', { metadata: { attachments: [{ id: assetId, name: 'notes.txt' }] } });
+  const answer = record('answer', 'assistant', 'Saved answer', { status: 'finished_successfully', metadata: {
+    content_references: [{ type: 'file', id: secondAssetId, name: 'output.txt' }],
+    model_dil_v2: { fallbackMarkdown: 'Chart', appData: { first: 1, second: 2 } },
+  } });
+  function reorder(value) {
+    if (Array.isArray(value)) return value.map(reorder);
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(Object.entries(value).reverse().map(([key, item]) => [key, reorder(item)]));
+  }
+  await t.test('accepts reordered object keys and absent optional fields on older pages', async () => {
+    let verify = false;
+    const { source } = acquisition(request => json(request.searchParams.has('before') ? page([question])
+      : (verify ? reorder : value => value)(page([answer], true, 'cursor', stable))));
+    await source.load();
+    verify = true;
+    await source.verify();
+  });
+  for (const [name, change] of Object.entries({
+    revision: value => { value.update_time++; },
+    title: value => { value.title = 'Renamed'; },
+    conversation: value => { value.conversation_id = 'different-conversation'; },
+    ordering: value => { value.messages.reverse(); },
+    attachment: value => { value.messages[0].metadata.attachments[0].id = secondAssetId; },
+    association: value => { value.messages[1].metadata.content_references[0].id = assetId; },
+    presentation: value => { value.messages[1].metadata.model_dil_v2.appData.second++; },
+    visibility: value => { value.messages[1].metadata.is_thinking_preamble_message = true; },
+    completion: value => { value.messages[1].metadata.finish_details = { type: 'interrupted' }; },
+  })) {
+    await t.test(name, async () => {
+      const current = structuredClone(page([question, answer], false, null, stable));
+      const { source } = acquisition(() => json(current));
+      await source.load();
+      change(current);
+      await assert.rejects(source.verify(), kind('modified'));
+    });
+  }
+  await t.test('ambiguous revision mismatch on an older page fails safely', async () => {
+    const { source } = acquisition(request => json(request.searchParams.has('before')
+      ? page([question], false, null, { update_time: 19 }) : page([answer], true, 'cursor', stable)));
+    await assert.rejects(source.load(), kind('modified'));
+  });
+  await t.test('tree verification checks content before the former tail comparison window', async () => {
+    const mapping = Object.fromEntries(Array.from({ length: 55 }, (_, index) =>
+      ['node-' + index, { parent: index > 0 ? 'node-' + (index - 1) : null,
+        message: record('m' + index, 'user', 'Earlier message') }]));
+    const { source } = acquisition(() => json({ current_node: 'node-54', mapping }));
+    await source.load();
+    mapping['node-0'].message.content.parts[0] = 'Edited';
+    await assert.rejects(source.verify(), kind('modified'));
+  });
+});
+
+test('verification checks session identity and permits token renewal for the same user', async t => {
+  for (const [name, initialUser, updatedUser, accepted] of [
+    ['renewal', { id: 'same-user' }, { id: 'same-user' }, true],
+    ['different user', { id: 'same-user' }, { id: 'other-user' }, false],
+    ['ambiguous renewal', undefined, undefined, false],
+  ]) {
+    await t.test(name, async () => {
+      let verify = false;
+      const { source } = acquisition(() => assert.fail('Injected fetch handles all requests'), {
+        fetch: async request => request.pathname === session
+          ? json({ accessToken: verify ? 'renewed-token' : 'original-token', user: verify ? updatedUser : initialUser })
+          : json(page([record('u', 'user', 'Question')])),
+      });
+      await source.load();
+      verify = true;
+      if (accepted) await source.verify();
+      else await assert.rejects(source.verify(), kind('modified'));
+    });
+  }
+});
+
 test('production pipeline stops before processing or formatting when older history is invalid', async () => {
   const { fetch } = simulated(url => json(url.searchParams.has('before') ? page([])
     : page([record('a', 'user', 'partial')], true, 'older')));
@@ -275,7 +443,6 @@ function binarySource(fields) {
   const source = createAcquisition({
     chat, signal: signal(), checkSource() {}, readAccount: () => null,
     progress() {}, requestProgress: update => updates.push(update),
-    fileTimeouts: { inactivity: 10, total: 60 }, timeout: 5,
     wait: async () => {}, ...fields,
   });
   return { source, updates };
@@ -283,7 +450,102 @@ function binarySource(fields) {
 
 const drainIO = () => new Promise(resolve => setImmediate(resolve));
 
-test('authenticated image bytes renew the inactivity window while lookup keeps its request timeout', async t => {
+function streamedJson() {
+  let body;
+  let cancelled = 0;
+  const response = new Response(new ReadableStream({
+    start(controller) { body = controller; },
+    cancel() { cancelled++; },
+  }), { headers: { 'Content-Type': 'application/json' } });
+  return { response, body, get cancelled() { return cancelled; } };
+}
+
+test('JSON headers and bytes renew inactivity and decode split UTF-8 past the former deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const headers = deferred();
+  const stream = streamedJson();
+  const { source, calls, counts } = acquisition(() => headers.promise);
+  const loading = source.load();
+  await drainIO();
+  t.mock.timers.tick(110_000);
+  headers.resolve(stream.response);
+  await drainIO();
+  const bytes = new TextEncoder().encode(JSON.stringify(page([record('u', 'user', 'Write 🌍')], false, null,
+    { title: 'UTF-8' })));
+  const split = bytes.indexOf(0xf0);
+  assert.ok(split >= 0);
+  for (const chunk of [bytes.subarray(0, split + 1), bytes.subarray(split + 1, split + 3), bytes.subarray(split + 3)]) {
+    t.mock.timers.tick(110_000);
+    stream.body.enqueue(chunk);
+    await drainIO();
+    assert.deepEqual(counts, []);
+  }
+  stream.body.close();
+  const result = await normalize(await loading, signal());
+  assert.equal(result.exchanges[0].user.parts[0].text, 'Write 🌍');
+  assert.equal(result.title, 'UTF-8');
+  assert.deepEqual(counts, [[1, 1]]);
+  assert.equal(calls.length, 2);
+  assert.equal(stream.response.body.locked, false);
+  t.mock.timers.tick(120_000);
+  assert.equal(stream.cancelled, 0);
+});
+
+test('a partial historical JSON page is discarded and retried at the same cursor', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stream = streamedJson();
+  let attempts = 0;
+  const { source, counts, pauses, calls, activity } = acquisition(request => {
+    if (!request.searchParams.has('before')) return json(page([record('a', 'assistant', 'Answer')], true, 'older'));
+    assert.equal(request.searchParams.get('before'), 'older');
+    if (++attempts === 1) return stream.response;
+    return json(page([record('u', 'user', 'Question')]));
+  });
+  const loading = source.load();
+  await drainIO();
+  stream.body.enqueue(new TextEncoder().encode('{"messages":['));
+  await drainIO();
+  t.mock.timers.tick(110_000);
+  stream.body.enqueue(new Uint8Array());
+  await drainIO();
+  assert.deepEqual(counts, [[1, 1]]);
+  t.mock.timers.tick(10_000);
+  const result = await normalize(await loading, signal());
+  assert.equal(result.exchanges[0].user.parts[0].text, 'Question');
+  assert.equal(result.exchanges[0].assistants[0].parts[0].text, 'Answer');
+  assert.deepEqual(counts, [[1, 1], [2, 2]]);
+  assert.deepEqual(pauses, [2000]);
+  assert.equal(calls.at(-1), calls.at(-2));
+  assert.deepEqual(activity.filter(update => update?.delay),
+    [{ kind: 'older', attempt: 1, delay: 2000, reason: 'inactivity' }]);
+  assert.equal(stream.cancelled, 1);
+  assert.equal(stream.response.body.locked, false);
+});
+
+test('cancellation interrupts an older JSON body without counting or retrying it', async () => {
+  const cancel = new AbortController();
+  const entered = deferred();
+  const stream = streamedJson();
+  const { source, calls, counts, pauses } = acquisition(request => {
+    if (!request.searchParams.has('before')) return json(page([record('a', 'assistant', 'Answer')], true, 'older'));
+    entered.resolve();
+    stream.body.enqueue(new TextEncoder().encode('{"messages":['));
+    return stream.response;
+  }, { signal: cancel.signal });
+  const loading = source.load();
+  await entered.promise;
+  await drainIO();
+  assert.equal(stream.response.body.locked, true);
+  cancel.abort();
+  await assert.rejects(loading, { name: 'AbortError' });
+  assert.equal(stream.response.body.locked, false);
+  assert.equal(stream.cancelled, 1);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(pauses, []);
+  assert.deepEqual(counts, [[1, 1]]);
+});
+
+test('authenticated image bytes and metadata requests use the same inactivity window', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const opened = deferred();
   let lookups = 0;
@@ -306,7 +568,7 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
   const body = await opened.promise;
   await drainIO();
   for (const bytes of [png.subarray(0, 20), png.subarray(20, 40), png.subarray(40)]) {
-    t.mock.timers.tick(8);
+    t.mock.timers.tick(110_000);
     body.enqueue(bytes);
     await drainIO();
   }
@@ -314,7 +576,7 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
   assert.deepEqual(new Uint8Array(await (await result).arrayBuffer()), png);
   assert.equal(lookups, 1);
   assert.deepEqual(updates, [{ kind: 'fileMetadata', attempt: 1 }, { kind: 'fileBytes', attempt: 1 }]);
-  t.mock.timers.tick(60);
+  t.mock.timers.tick(300_000);
 
   let pendingLookups = 0;
   const lookup = binarySource({
@@ -323,14 +585,14 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
       return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     },
   });
-  const outcome = assert.rejects(lookup.source.nativeFile(candidate, () => {}), kind('timeout'));
+  const outcome = assert.rejects(lookup.source.nativeFile(candidate, () => {}), kind('inactivity'));
   for (let attempt = 0; attempt < 3; attempt++) {
-    t.mock.timers.tick(5);
+    t.mock.timers.tick(120_000);
     await drainIO();
   }
   await outcome;
   assert.equal(pendingLookups, 3);
-  assert.deepEqual(lookup.updates.filter(update => update.delay).map(update => update.reason), ['timeout', 'timeout']);
+  assert.deepEqual(lookup.updates.filter(update => update.delay).map(update => update.reason), ['inactivity', 'inactivity']);
 });
 
 test('a stalled image retries from the beginning and ignores empty chunks as progress', async t => {
@@ -338,6 +600,7 @@ test('a stalled image retries from the beginning and ignores empty chunks as pro
   const opened = deferred();
   let attempts = 0;
   const { source, updates } = binarySource({
+    inactivity: 10,
     fetch: async (_url, { signal }) => {
       if (++attempts === 2) return new Response(png, { headers: { 'Content-Type': 'image/png' } });
       const stream = imageStream(signal);
@@ -345,7 +608,8 @@ test('a stalled image retries from the beginning and ignores empty chunks as pro
       return stream.response;
     },
   });
-  const image = source.publicImage(imageUrl, () => {});
+  const reservations = [];
+  const image = source.publicImage(imageUrl, bytes => reservations.push(bytes));
   const body = await opened.promise;
   body.enqueue(png.subarray(0, 12));
   await drainIO();
@@ -355,59 +619,10 @@ test('a stalled image retries from the beginning and ignores empty chunks as pro
   t.mock.timers.tick(3);
   assert.deepEqual(new Uint8Array(await (await image).arrayBuffer()), png);
   assert.equal(attempts, 2);
+  assert.deepEqual(reservations, [0, 12, 0, 0, png.length]);
   assert.deepEqual(updates.filter(update => update.delay), [
     { kind: 'publicImage', attempt: 1, delay: 2000, reason: 'inactivity' },
   ]);
-});
-
-test('the image deadline bounds both progressing transfers and retry backoff', async t => {
-  await t.test('progress cannot extend the total deadline', async t => {
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    const opened = deferred();
-    let attempts = 0;
-    const { source, updates } = binarySource({
-      fileTimeouts: { inactivity: 10, total: 20 },
-      fetch: async (_url, { signal }) => {
-        attempts++;
-        const stream = imageStream(signal);
-        opened.resolve(stream.body);
-        return stream.response;
-      },
-    });
-    const outcome = assert.rejects(source.publicImage(imageUrl, () => {}), kind('fileDeadline'));
-    const body = await opened.promise;
-    await drainIO();
-    for (const bytes of [png.subarray(0, 12), png.subarray(12, 18)]) {
-      t.mock.timers.tick(8);
-      body.enqueue(bytes);
-      await drainIO();
-    }
-    t.mock.timers.tick(4);
-    await outcome;
-    assert.equal(attempts, 1);
-    assert.deepEqual(updates, [{ kind: 'publicImage', attempt: 1 }]);
-  });
-  await t.test('the deadline interrupts Retry-After before another request', async t => {
-    t.mock.timers.enable({ apis: ['setTimeout'] });
-    const entered = deferred();
-    let attempts = 0;
-    const { source, updates } = binarySource({
-      fetch: async () => { attempts++; return status(429, { 'Retry-After': '7' }); },
-      wait: (ms, signal) => {
-        const waiting = pause(ms, signal);
-        entered.resolve();
-        return waiting;
-      },
-    });
-    const outcome = assert.rejects(source.publicImage(imageUrl, () => {}), kind('fileDeadline'));
-    await entered.promise;
-    t.mock.timers.tick(60);
-    await outcome;
-    assert.equal(attempts, 1);
-    assert.deepEqual(updates.filter(update => update.delay), [
-      { kind: 'publicImage', attempt: 1, delay: 7000, status: 429 },
-    ]);
-  });
 });
 
 test('public access denials and ambiguous failures before headers skip retry', async () => {

@@ -12,7 +12,7 @@ export interface RequestProgress {
   attempt: number;
   delay?: number;
   status?: number;
-  reason?: 'network' | 'timeout' | 'inactivity';
+  reason?: 'network' | 'inactivity';
 }
 
 export type Progress =
@@ -95,7 +95,7 @@ function requestFrom(value: unknown): RequestProgress | undefined {
   }
   if (data.reason !== undefined) {
     if (request.status !== undefined || request.delay === undefined ||
-        (data.reason !== 'network' && data.reason !== 'timeout' && data.reason !== 'inactivity')) return;
+        (data.reason !== 'network' && data.reason !== 'inactivity')) return;
     request.reason = data.reason;
   }
   return request;

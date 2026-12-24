@@ -25,6 +25,19 @@ export function object(value: unknown): Record<string, unknown> | undefined {
     ? value as Record<string, unknown> : undefined;
 }
 
+export function equalJson(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((item, index) => equalJson(item, right[index]));
+  }
+  const a = object(left);
+  const b = object(right);
+  if (!a || !b) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length &&
+    keys.every(key => Object.hasOwn(b, key) && equalJson(a[key], b[key]));
+}
+
 export function text(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
@@ -99,6 +112,16 @@ export function savedChat(value: unknown): Chat | undefined {
 }
 
 export type Role = 'user' | 'assistant';
+export const internalContentTypes: ReadonlySet<string> = new Set([
+  'user_editable_context', 'model_editable_context', 'thoughts', 'reasoning_recap',
+  'tether_browsing_display', 'tether_browsing_code', 'execution_output', 'system_error',
+]);
+
+export function hiddenMessage(metadata?: Record<string, unknown>): boolean {
+  return Boolean(metadata?.is_visually_hidden_from_conversation || metadata?.is_user_system_message ||
+    metadata?.is_redacted || metadata?.is_thinking_preamble_message);
+}
+
 interface PartPlacement { join?: true }
 export interface TextPart extends PartPlacement { type: 'text'; text: string; literal?: true }
 export interface Marker extends PartPlacement {
@@ -164,7 +187,7 @@ export const errors = {
   changed: 'The source chat changed or closed. Reopen it and try again.',
   modified: 'The conversation or account changed. Finish or stop any response, then retry.',
   network: 'ChatGPT could not be reached. Check your connection and try again.',
-  timeout: 'ChatGPT did not respond in time. Try again.',
+  inactivity: 'The request stopped receiving data. Try again.',
   rateLimit: 'ChatGPT is rate limiting requests. Wait a moment and try again.',
   service: 'ChatGPT could not complete a request. Try again later.',
   schema: 'ChatGPT returned an unrecognized conversation format. No file was created.',
@@ -172,8 +195,6 @@ export const errors = {
   empty: 'There are no eligible messages in this range.',
   unavailable: 'The file could not be retrieved.',
   oversized: 'The file exceeds the 64 MiB limit.',
-  fileStall: 'The file stopped sending data.',
-  fileDeadline: 'The file exceeded the total download time limit.',
   size: 'The export exceeded a file or memory limit. Try a smaller range or turn off some file categories.',
   file: 'The export file could not be prepared. Try a smaller range or turn off some file categories.',
   interrupted: 'The export was interrupted. Keep the source tab open and try again.',

@@ -841,7 +841,7 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     assert.equal(element('progress').value, 3);
     assert.equal(dom.window.document.activeElement, action);
     for (const [request, expected] of [
-      [{ kind: 'fileMetadata', attempt: 1, delay: 2000, reason: 'timeout' }, /File lookup timed out/],
+      [{ kind: 'fileMetadata', attempt: 1, delay: 2000, reason: 'inactivity' }, /File lookup stalled while waiting for data/],
       [{ kind: 'fileBytes', attempt: 1, delay: 2000, reason: 'inactivity' }, /stalled while waiting for data/],
       [{ kind: 'fileBytes', attempt: 1, delay: 7000, status: 429 }, /HTTP 429.*7 s/],
       [{ kind: 'publicImage', attempt: 1, delay: 2000, reason: 'network' }, /failed with a network error/],

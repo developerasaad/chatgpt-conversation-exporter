@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import {
-  chatOrigin, ExportError, individualFileLimit, object, pause, text, whole, yieldToBrowser,
+  chatOrigin, equalJson, ExportError, hiddenMessage, individualFileLimit, internalContentTypes,
+  object, pause, text, whole, yieldToBrowser,
   type Chat, type FileCandidate, type FileLocator,
 } from '../shared/model.ts';
 import type { RequestKind, RequestProgress } from '../shared/protocol.ts';
@@ -10,8 +11,7 @@ const turnCount = '25';
 const transient = new Set([408, 429, 500, 502, 503, 504]);
 const changing = new Set(['in_progress', 'pending', 'streaming']);
 
-const requestTimeout = 120_000;
-const fileTimeouts = { inactivity: 120_000, total: 300_000 };
+const requestInactivity = 120_000;
 
 interface Context {
   chat: Chat;
@@ -22,8 +22,7 @@ interface Context {
   requestProgress: (retry?: RequestProgress) => void;
   fetch?: typeof fetch;
   wait?: typeof pause;
-  timeout?: number;
-  fileTimeouts?: typeof fileTimeouts;
+  inactivity?: number;
 }
 
 type RecordData = Record<string, unknown>;
@@ -139,55 +138,83 @@ export function messageRecord(value: unknown): { message: RecordData; id?: strin
   return { message, ...(id ? { id } : {}) };
 }
 
-export function checkMessageStatus(message: RecordData): void {
-  if (typeof message.status === 'string' && changing.has(message.status)) {
-    throw new ExportError('modified');
-  }
-}
-
-function activeAnchor(records: unknown[], tree: boolean): string {
-  // The pagination API returns an ordered active slice. Compare its tail as well
-  // as the server's branch and update fields when checking for concurrent edits.
-  const relevant = tree ? records.slice(-50) : records;
-  return records.length + ':' + JSON.stringify(relevant.map(record => {
-    const { message, id } = messageRecord(record);
-    checkMessageStatus(message);
+async function responseBoundary(records: unknown[], signal: AbortSignal): Promise<boolean> {
+  for (let index = records.length - 1; index >= 0; index--) {
+    if ((records.length - index) % 128 === 0) await yieldToBrowser(signal);
+    const { message } = messageRecord(records[index]);
+    const role = object(message.author)?.role;
     const metadata = object(message.metadata);
-    return [
-      id, message.author, message.recipient, message.channel, message.status, message.content,
-      metadata?.is_visually_hidden_from_conversation, metadata?.is_user_system_message,
-      metadata?.is_redacted, metadata?.attachments, metadata?.content_references,
-      metadata?.image_gen_title, metadata?.image_gen_task_id, metadata?.is_complete, metadata?.model_dil_v2,
-    ];
-  }));
+    const type = text(object(message.content)?.content_type);
+    const visible = !hiddenMessage(metadata) && (!message.recipient || message.recipient === 'all') &&
+      Boolean(type && !internalContentTypes.has(type));
+    if (role === 'user' && visible) return true;
+    if (role !== 'assistant' && role !== 'tool') continue;
+
+    const interrupted = object(metadata?.finish_details)?.type === 'interrupted';
+    const settled = interrupted || message.status === 'finished_successfully' &&
+      message.end_turn !== false && metadata?.is_complete !== false;
+    // Earlier records outside the newest unresolved response cannot establish
+    // current generation. A response can span more than one page.
+    if (settled && visible && role === 'assistant' && (!message.channel || message.channel === 'final')) return true;
+    if (!interrupted && typeof message.status === 'string' && changing.has(message.status)) {
+      throw new ExportError('modified');
+    }
+  }
+  return false;
 }
 
-function indexPage(records: unknown[], order: Map<string, number>, first: number, older: boolean): number {
-  const pageIds = new Set<string>();
-  const added: string[] = [];
+function anchorRecord(record: unknown, tree: boolean): unknown[] {
+  const { message, id } = messageRecord(record);
+  const metadata = object(message.metadata);
+  return [
+    tree ? object(record)?.id : undefined, id, message.author, message.recipient, message.channel,
+    message.status, message.end_turn, message.content, metadata?.is_visually_hidden_from_conversation,
+    metadata?.is_user_system_message, metadata?.is_redacted, metadata?.is_thinking_preamble_message,
+    metadata?.attachments, metadata?.content_references, metadata?.image_gen_title, metadata?.image_gen_task_id,
+    metadata?.is_complete, metadata?.is_error, metadata?.finish_details, metadata?.model_dil_v2,
+  ];
+}
+
+async function activeAnchor(records: unknown[], tree: boolean, signal: AbortSignal): Promise<unknown[][]> {
+  const anchor: unknown[][] = [];
+  for (const record of records) {
+    if (anchor.length % 128 === 127) await yieldToBrowser(signal);
+    anchor.push(anchorRecord(record, tree));
+  }
+  return anchor;
+}
+
+interface IndexedRecord { position: number; message: RecordData }
+
+function indexPage(records: unknown[], order: Map<string, IndexedRecord>, first: number, older: boolean): number {
+  const pageMessages = new Map<string, RecordData>();
+  const added: [string, RecordData][] = [];
   let overlap = 0;
   let progressed = false;
   for (const record of records) {
-    const { message, id } = messageRecord(record);
-    checkMessageStatus(message);
+    const { id, message } = messageRecord(record);
     if (!id) {
       progressed = true;
       continue;
     }
-    if (pageIds.has(id)) continue;
-    pageIds.add(id);
+    const duplicate = pageMessages.get(id);
+    if (duplicate) {
+      if (!equalJson(duplicate, message)) throw new ExportError('history');
+      continue;
+    }
+    pageMessages.set(id, message);
     const previously = order.get(id);
     if (previously === undefined) {
       if (overlap) throw new ExportError('history');
-      added.push(id);
+      added.push([id, message]);
       progressed = true;
-    } else if (previously !== first + overlap++) {
+    } else if (previously.position !== first + overlap++ || !equalJson(previously.message, message)) {
       throw new ExportError('history');
     }
   }
   if (older && !progressed) throw new ExportError('history');
   const start = first - added.length;
-  for (const [index, id] of added.entries()) order.set(id, start + index);
+  for (const [index, [id, message]] of added.entries()) order.set(id, { position: start + index, message });
   return start;
 }
 
@@ -205,6 +232,11 @@ function retryDelay(value: string | null, attempt: number): number {
   return Math.max(2000 * attempt, Number.isNaN(delay) ? 0 : delay);
 }
 
+function accessToken(session: RecordData): string | undefined {
+  const token = text(session.accessToken);
+  return token && /^[\x21-\x7e]+$/.test(token) ? token : undefined;
+}
+
 interface History { title: string; chunks: unknown[][] }
 
 export function createAcquisition(context: Context) {
@@ -217,7 +249,7 @@ export function createAcquisition(context: Context) {
   const sessionPath = '/api/auth/session';
   let token: string | undefined;
   let userId: string | undefined;
-  let latest: { path: string; snapshot: Snapshot; anchor: string; tree: boolean; previous?: boolean } | undefined;
+  let latest: { path: string; snapshot: Snapshot; anchor: unknown[][]; tree: boolean; previous?: boolean } | undefined;
 
   function check(): void {
     signal.throwIfAborted();
@@ -227,91 +259,85 @@ export function createAcquisition(context: Context) {
 
   async function request<T>(
     url: URL, kind: RequestKind, init: RequestInit & { targetAddressSpace?: 'public' },
-    decode: (response: Response, onProgress: () => void) => Promise<T>, requestSignal = signal,
+    decode: (response: Response, transfer: Transfer) => Promise<T>, requestSignal = signal,
   ): Promise<T> {
     const binary = kind === 'fileBytes' || kind === 'publicImage';
-    const limits = context.fileTimeouts ?? fileTimeouts;
-    const overall = binary ? new AbortController() : undefined;
-    const lifetime = overall ? AbortSignal.any([requestSignal, overall.signal]) : requestSignal;
-    const deadline = overall && setTimeout(() => overall.abort(new ExportError('fileDeadline')), limits.total);
-
-    try {
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        check();
-        lifetime.throwIfAborted();
-        context.requestProgress({ kind, attempt });
-        const timeout = new AbortController();
-        const attemptSignal = AbortSignal.any([lifetime, timeout.signal]);
-        const interval = binary ? limits.inactivity : context.timeout ?? requestTimeout;
-        const timeoutCode = binary ? 'fileStall' : 'timeout';
-        let timer = setTimeout(expire, interval);
-        function expire() {
-          timeout.abort(new ExportError(timeoutCode));
-        }
-        function onProgress() {
+    const interval = context.inactivity ?? requestInactivity;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      check();
+      requestSignal.throwIfAborted();
+      context.requestProgress({ kind, attempt });
+      const stalled = new AbortController();
+      const attemptSignal = AbortSignal.any([requestSignal, stalled.signal]);
+      let timer = setTimeout(expire, interval);
+      let complete = false;
+      function expire() {
+        stalled.abort(new ExportError('inactivity'));
+      }
+      const transfer: Transfer = {
+        signal: attemptSignal,
+        progress() {
           check();
           attemptSignal.throwIfAborted();
           clearTimeout(timer);
           timer = setTimeout(expire, interval);
-        }
-
-        let delay = 2000 * attempt;
-        let failure: ExportError;
-        let receivedHeaders = false;
-        try {
-          const response = await fetchRequest(url, {
-            method: 'GET', ...init, redirect: 'manual',
-            cache: 'no-store', referrerPolicy: 'no-referrer', signal: attemptSignal,
-          });
-          receivedHeaders = true;
-          if (response.type === 'opaqueredirect' || response.redirected ||
-              (binary && response.url && response.url !== url.href) ||
-              (response.status >= 300 && response.status < 400)) {
-            if (response.body) void response.body.cancel().catch(() => {});
-            throw new ExportError(kind === 'session' ? 'signedOut' : 'denied');
-          }
-          if (!response.ok) {
-            delay = retryDelay(response.headers.get('Retry-After'), attempt);
-            if (response.body) void response.body.cancel().catch(() => {});
-            throw statusCode(response.status);
-          }
-          if (binary) onProgress();
-          const result = await decode(response, onProgress);
-          check();
-          attemptSignal.throwIfAborted();
-          return result;
-        } catch (error) {
-          check();
-          lifetime.throwIfAborted();
-          if (error instanceof RangeError) throw error;
-          failure = timeout.signal.aborted ? new ExportError(timeoutCode)
-            : error instanceof ExportError ? error
-            : error instanceof TypeError ? new ExportError('network')
-            : new ExportError('schema');
-        } finally {
+        },
+        complete() {
+          complete = true;
           clearTimeout(timer);
+        },
+      };
+
+      let delay = 2000 * attempt;
+      let failure: ExportError;
+      let response: Response | undefined;
+      try {
+        response = await fetchRequest(url, {
+          method: 'GET', ...init, redirect: 'manual',
+          cache: 'no-store', referrerPolicy: 'no-referrer', signal: attemptSignal,
+        });
+        if (response.type === 'opaqueredirect' || response.redirected ||
+            (binary && response.url && response.url !== url.href) ||
+            (response.status >= 300 && response.status < 400)) {
+          throw new ExportError(kind === 'session' ? 'signedOut' : 'denied');
         }
-        const reason = failure.code === 'fileStall' ? 'inactivity'
-          : failure.code === 'timeout' ? 'timeout' : failure.code === 'network' ? 'network' : undefined;
-        const retryable = failure.status === undefined ? reason !== undefined : transient.has(failure.status);
-        // A public request rejected before headers may have been blocked by
-        // the browser. Let the collector try the next verified source instead.
-        const rejectedPublicRequest = kind === 'publicImage' && !receivedHeaders && reason === 'network';
-        if (!retryable || rejectedPublicRequest || attempt === 3 || delay > 60_000) throw failure;
-        const retry: RequestProgress = { kind, attempt, delay };
-        if (failure.status !== undefined) retry.status = failure.status;
-        else if (reason) retry.reason = reason;
-        context.requestProgress(retry);
-        await wait(delay, lifetime);
+        if (!response.ok) {
+          delay = retryDelay(response.headers.get('Retry-After'), attempt);
+          throw statusCode(response.status);
+        }
+        transfer.progress();
+        const result = await decode(response, transfer);
+        check();
+        attemptSignal.throwIfAborted();
+        return result;
+      } catch (error) {
+        check();
+        requestSignal.throwIfAborted();
+        if (error instanceof RangeError) throw error;
+        failure = stalled.signal.aborted ? new ExportError('inactivity')
+          : error instanceof ExportError ? error
+          : error instanceof TypeError ? new ExportError('network') : new ExportError('schema');
+      } finally {
+        clearTimeout(timer);
+        if (!complete) void response?.body?.cancel().catch(() => {});
       }
-      throw new ExportError('service');
-    } finally {
-      clearTimeout(deadline);
+      const reason = failure.code === 'inactivity' || failure.code === 'network' ? failure.code : undefined;
+      const retryable = failure.status === undefined ? reason !== undefined : transient.has(failure.status);
+      // A public request rejected before headers may have been blocked by
+      // the browser. Let the collector try the next verified source instead.
+      const rejectedPublicRequest = kind === 'publicImage' && !response && reason === 'network';
+      if (!retryable || rejectedPublicRequest || attempt === 3 || delay > 60_000) throw failure;
+      const retry: RequestProgress = { kind, attempt, delay };
+      if (failure.status !== undefined) retry.status = failure.status;
+      else if (reason) retry.reason = reason;
+      context.requestProgress(retry);
+      await wait(delay, requestSignal);
     }
+    throw new ExportError('service');
   }
 
   function authenticated<T>(
-    path: string, kind: RequestKind, decode: (response: Response, onProgress: () => void) => Promise<T>, requestSignal = signal,
+    path: string, kind: RequestKind, decode: (response: Response, transfer: Transfer) => Promise<T>, requestSignal = signal,
   ): Promise<T> {
     const url = new URL(path, chatOrigin);
     if (url.origin !== chatOrigin || url.username || url.password) throw new ExportError('unavailable');
@@ -326,13 +352,13 @@ export function createAcquisition(context: Context) {
   }
 
   function get(path: string, kind: RequestKind, requestSignal = signal): Promise<RecordData> {
-    return authenticated(path, kind, async response => responseObject(await response.json()), requestSignal);
+    return authenticated(path, kind, readJson, requestSignal);
   }
 
   async function load(): Promise<History> {
     const session = await get(sessionPath, 'session');
-    token = text(session.accessToken);
-    if (!token || !/^[\x21-\x7e]+$/.test(token)) throw new ExportError('signedOut');
+    token = accessToken(session);
+    if (!token) throw new ExportError('signedOut');
     userId = text(object(session.user)?.id);
 
     let path = pagePath(root);
@@ -347,7 +373,8 @@ export function createAcquisition(context: Context) {
     const snapshot = readSnapshot(data, chat);
     if (data.mapping != null) {
       const records = await treeBranch(data, signal);
-      latest = { path, snapshot: { ...snapshot }, anchor: activeAnchor(records, true), tree: true };
+      await responseBoundary(records, signal);
+      latest = { path, snapshot, anchor: await activeAnchor(records, true, signal), tree: true };
       context.progress(1, records.length);
       return { title: snapshot.title ?? 'ChatGPT', chunks: [records] };
     }
@@ -360,11 +387,11 @@ export function createAcquisition(context: Context) {
     }
     let page = asPage(data);
     if (page.next) throw new ExportError('history');
-    latest = {
-      path, snapshot: readSnapshot(data, chat), anchor: activeAnchor(page.records, false), tree: false, previous: page.previous,
-    };
-    const recordOrder = new Map<string, number>();
+    const latestPage = page;
+    const latestSnapshot = readSnapshot(data, chat);
+    const recordOrder = new Map<string, IndexedRecord>();
     let first = indexPage(page.records, recordOrder, 0, false);
+    let foundBoundary = await responseBoundary(page.records, signal);
     const chunks = [page.records];
     let total = page.records.length;
     context.progress(1, total);
@@ -385,10 +412,15 @@ export function createAcquisition(context: Context) {
         throw new ExportError('history');
       }
       first = indexPage(page.records, recordOrder, first, true);
+      if (!foundBoundary) foundBoundary = await responseBoundary(page.records, signal);
       chunks.push(page.records);
       total += page.records.length;
       context.progress(chunks.length, total);
     }
+    latest = {
+      path, snapshot: latestSnapshot, anchor: await activeAnchor(latestPage.records, false, signal),
+      tree: false, previous: latestPage.previous,
+    };
     return { title: snapshot.title ?? 'ChatGPT', chunks: chunks.reverse() };
   }
 
@@ -396,7 +428,8 @@ export function createAcquisition(context: Context) {
     check();
     if (!latest) throw new ExportError('history');
     const session = await get(sessionPath, 'check');
-    if (!text(session.accessToken) || text(object(session.user)?.id) !== userId) {
+    const verifiedToken = accessToken(session);
+    if (!verifiedToken || text(object(session.user)?.id) !== userId || (!userId && verifiedToken !== token)) {
       throw new ExportError('modified');
     }
     const data = await get(latest.path, 'check');
@@ -405,9 +438,15 @@ export function createAcquisition(context: Context) {
       if (latest.snapshot[key] !== after[key]) throw new ExportError('modified');
     }
     const page = latest.tree ? undefined : asPage(data);
-    if (page?.next || page?.previous !== latest.previous ||
-        activeAnchor(page?.records ?? await treeBranch(data, signal), latest.tree) !== latest.anchor) {
+    const records = page?.records ?? await treeBranch(data, signal);
+    if (page?.next || page?.previous !== latest.previous || records.length !== latest.anchor.length) {
       throw new ExportError('modified');
+    }
+    for (let index = 0; index < records.length; index++) {
+      if (index % 128 === 127) await yieldToBrowser(signal);
+      if (!equalJson(anchorRecord(records[index], latest.tree), latest.anchor[index])) {
+        throw new ExportError('modified');
+      }
     }
     context.requestProgress();
   }
@@ -432,8 +471,8 @@ export function createAcquisition(context: Context) {
     const deliveredSize = whole(metadata.file_size_bytes) ? metadata.file_size_bytes : undefined;
     if (deliveredSize !== undefined && deliveredSize > individualFileLimit) throw new ExportError('oversized');
     if (size !== undefined && deliveredSize !== undefined && size !== deliveredSize) throw new ExportError('unavailable');
-    return authenticated(location.href, 'fileBytes', async (response, onProgress) => {
-      const blob = await readBinary(response, onProgress, trackSize, {
+    return authenticated(location.href, 'fileBytes', async (response, transfer) => {
+      const blob = await readBinary(response, transfer, trackSize, {
         general: kind === 'download', expectedSize: deliveredSize ?? size,
         declared: createdDownload ? mediaType(metadata.mime_type) ?? declared : declared,
       });
@@ -460,8 +499,8 @@ export function createAcquisition(context: Context) {
     const size = metadata.file_size_bytes;
     if (size != null && !whole(size)) throw new ExportError('unavailable');
     if (whole(size) && size > individualFileLimit) throw new ExportError('oversized');
-    return authenticated(location.href, 'fileBytes', async (response, onProgress) => {
-      const blob = await readBinary(response, onProgress, trackSize, {
+    return authenticated(location.href, 'fileBytes', async (response, transfer) => {
+      const blob = await readBinary(response, transfer, trackSize, {
         general: true, expectedSize: whole(size) ? size : undefined, declared: mediaType(metadata.mime_type),
       });
       return {
@@ -477,7 +516,7 @@ export function createAcquisition(context: Context) {
     if (!url) throw new ExportError('unavailable');
     const init = { credentials: 'omit', mode: 'cors', targetAddressSpace: 'public' } as const;
     return request(url, 'publicImage', init,
-      (response, onProgress) => readBinary(response, onProgress, trackSize), requestSignal);
+      (response, transfer) => readBinary(response, transfer, trackSize), requestSignal);
   }
 
   return { load, verify, nativeFile, sandboxFile, publicImage, check };
@@ -550,8 +589,48 @@ function headerSize(value: string | null): number | undefined {
   return value !== null && /^\d+$/.test(value) ? Number(value) : undefined;
 }
 
+interface Transfer {
+  signal: AbortSignal;
+  progress(): void;
+  complete(): void;
+}
+
+async function readBody(response: Response, transfer: Transfer, consume: (chunk: Uint8Array) => void): Promise<void> {
+  const reader = response.body?.getReader();
+  if (reader) {
+    const { signal } = transfer;
+    const cancel = () => { void reader.cancel().catch(() => {}); };
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      signal.throwIfAborted();
+      for (;;) {
+        const { value, done } = await reader.read();
+        signal.throwIfAborted();
+        if (done) break;
+        if (!value.byteLength) continue;
+        transfer.progress();
+        consume(value);
+      }
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      reader.releaseLock();
+    }
+  }
+  transfer.complete();
+}
+
+async function readJson(response: Response, transfer: Transfer): Promise<RecordData> {
+  const decoder = new TextDecoder();
+  const fragments: string[] = [];
+  await readBody(response, transfer, chunk => {
+    fragments.push(decoder.decode(chunk, { stream: true }));
+  });
+  fragments.push(decoder.decode());
+  return responseObject(JSON.parse(fragments.join('')));
+}
+
 async function readBinary(
-  response: Response, onProgress: () => void, trackSize: (bytes: number) => void,
+  response: Response, transfer: Transfer, trackSize: (bytes: number) => void,
   native?: { general: boolean; expectedSize: number | undefined; declared: string | undefined },
 ): Promise<Blob> {
   const type = mediaType(response.headers.get('Content-Type'));
@@ -569,8 +648,7 @@ async function readBinary(
       !disposition && native.expectedSize === undefined);
   const emptyAllowed = native?.general && (native.expectedSize === 0 || disposition && length === 0);
 
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  let complete = false;
+  let saved = false;
   try {
     trackSize(0);
     if (length !== undefined && length > individualFileLimit) throw new ExportError('oversized');
@@ -579,32 +657,20 @@ async function readBinary(
         !response.body && !emptyAllowed) throw new ExportError('unavailable');
     const chunks: Uint8Array<ArrayBuffer>[] = [];
     let bytes = 0;
-    if (response.body) {
-      reader = response.body.getReader();
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (!value.byteLength) continue;
-        onProgress();
-        bytes += value.byteLength;
-        if (bytes > individualFileLimit) throw new ExportError('oversized');
-        if (expected !== undefined && bytes > expected) throw new ExportError('unavailable');
-        trackSize(bytes);
-        // Fetch byte streams normally supply ArrayBuffer-backed chunks.
-        chunks.push(value.buffer instanceof ArrayBuffer
-          ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value));
-      }
-    }
+    await readBody(response, transfer, value => {
+      bytes += value.byteLength;
+      if (bytes > individualFileLimit) throw new ExportError('oversized');
+      if (expected !== undefined && bytes > expected) throw new ExportError('unavailable');
+      trackSize(bytes);
+      // Fetch byte streams normally supply ArrayBuffer-backed chunks.
+      chunks.push(value.buffer instanceof ArrayBuffer
+        ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value));
+    });
     if (expected !== undefined && bytes !== expected || !bytes && !emptyAllowed) throw new ExportError('unavailable');
     const blob = new Blob(chunks, { type: specificType ?? declared ?? type ?? '' });
-    complete = true;
+    saved = true;
     return blob;
   } finally {
-    if (!complete) {
-      trackSize(0);
-      const cancellation = reader ? reader.cancel() : response.body?.cancel();
-      void cancellation?.catch(() => {});
-    }
-    reader?.releaseLock();
+    if (!saved) trackSize(0);
   }
 }

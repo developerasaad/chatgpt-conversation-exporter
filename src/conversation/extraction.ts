@@ -1,35 +1,18 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import { markdownSource, type SourceSpan } from '../export/formats.ts';
-import { checkMessageStatus, fileId, mediaType, messageRecord, publicImageUrl, sandboxPath } from './acquisition.ts';
+import { fileId, mediaType, messageRecord, publicImageUrl, sandboxPath } from './acquisition.ts';
 import {
-  ExportError, messages, object, rangeCount, text, whole, yieldToBrowser,
+  equalJson, ExportError, hiddenMessage, internalContentTypes, messages, object, rangeCount, text, whole, yieldToBrowser,
   type FileCandidate, type Conversation, type Exchange, type Message, type Range, type SourcePart,
 } from '../shared/model.ts';
 
-const internalTypes = new Set([
-  'user_editable_context', 'model_editable_context', 'thoughts', 'reasoning_recap',
-  'tether_browsing_display', 'tether_browsing_code', 'execution_output', 'system_error',
-]);
 const unsupportedParts = new Map([
   ['audio_asset_pointer', 'Audio content is not supported'],
   ['audio_transcription', 'Audio content is not supported'],
   ['video_asset_pointer', 'Video content is not supported'],
   ['real_time_user_audio_video_asset_pointer', 'Audio or video content is not supported'],
 ]);
-
-function equivalence(left: unknown, right: unknown): boolean {
-  if (left === right) return true;
-  if (Array.isArray(left) && Array.isArray(right)) {
-    return left.length === right.length && left.every((item, index) => equivalence(item, right[index]));
-  }
-  const a = object(left);
-  const b = object(right);
-  if (!a || !b) return false;
-  const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length &&
-    keys.every(key => Object.hasOwn(b, key) && equivalence(a[key], b[key]));
-}
 
 function nativeId(value: unknown): string | undefined {
   const id = typeof value === 'string' ? /^(?:sediment|file-service):\/\/(.+)$/.exec(value)?.[1] : undefined;
@@ -475,8 +458,7 @@ function eligible(
 
   const metadata = object(message.metadata);
   if (message.metadata != null && !metadata) throw new ExportError('schema');
-  if (metadata?.is_visually_hidden_from_conversation || metadata?.is_user_system_message ||
-      metadata?.is_redacted || metadata?.is_thinking_preamble_message) return;
+  if (hiddenMessage(metadata)) return;
   if (message.recipient != null && typeof message.recipient !== 'string') throw new ExportError('schema');
   if (message.channel != null && typeof message.channel !== 'string') throw new ExportError('schema');
   const content = object(message.content);
@@ -492,7 +474,7 @@ function eligible(
     if (shadowTool) shadows.set(answer, shadowTool);
     return answer;
   }
-  if (type && internalTypes.has(type)) return;
+  if (type && internalContentTypes.has(type)) return;
   if (!content || !type) throw new ExportError('schema');
   const parts: SourcePart[] = [];
   let originalText: string[] = [];
@@ -531,7 +513,7 @@ function eligible(
         if (typeof part.text !== 'string') throw new ExportError('schema');
         parts.push({ type: 'text', text: part.text });
       } else {
-        if (internalTypes.has(partType)) continue;
+        if (internalContentTypes.has(partType)) continue;
         const description = unsupportedParts.get(partType);
         if (!description) throw new ExportError('schema');
         if (typeof part.text === 'string') parts.push({ type: 'text', text: part.text });
@@ -599,11 +581,10 @@ export async function normalize(
     for (const raw of chunk) {
       if (++processed % 128 === 0) await yieldToBrowser(signal);
       const { message, id } = messageRecord(raw);
-      checkMessageStatus(message);
       if (id) {
         const previous = seen.get(id);
         if (previous) {
-          if (!equivalence(previous, message)) throw new ExportError('history');
+          if (!equalJson(previous, message)) throw new ExportError('history');
           continue;
         }
         seen.set(id, message);

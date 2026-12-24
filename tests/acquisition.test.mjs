@@ -5,9 +5,9 @@ import { test } from 'node:test';
 import { createAcquisition } from '../src/conversation/acquisition.ts';
 import { normalize, select } from '../src/conversation/extraction.ts';
 import { exportConversation } from '../src/export/pipeline.ts';
-import { defaults } from '../src/shared/model.ts';
+import { defaults, pause } from '../src/shared/model.ts';
 import {
-  chat, deferred, json, legacy, page, record, root, session, signal, simulated, status,
+  assetId, chat, deferred, json, legacy, page, png, record, root, session, signal, simulated, status,
 } from './fixtures.mjs';
 
 function acquisition(route, fields = {}) {
@@ -254,4 +254,174 @@ test('production pipeline stops before processing or formatting when older histo
     checkSource() {}, report: progress => stages.push(progress.stage),
   }), kind('history'));
   assert.deepEqual([...new Set(stages)], ['retrieving']);
+});
+
+const imageUrl = 'https://images.example.com/fixture.png';
+
+function imageStream(signal) {
+  let body;
+  const response = new Response(new ReadableStream({
+    start(controller) {
+      body = controller;
+      signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+    },
+  }), { headers: { 'Content-Type': 'image/png' } });
+  return { response, body };
+}
+
+function binarySource(fields) {
+  const updates = [];
+  const source = createAcquisition({
+    chat, signal: signal(), checkSource() {}, readAccount: () => null,
+    progress() {}, requestProgress: update => updates.push(update),
+    imageTimeouts: { inactivity: 10, total: 60 }, timeout: 5,
+    wait: async () => {}, ...fields,
+  });
+  return { source, updates };
+}
+
+const drainIO = () => new Promise(resolve => setImmediate(resolve));
+
+test('authenticated image bytes renew the inactivity window while lookup keeps its request timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const opened = deferred();
+  let lookups = 0;
+  const { source, updates } = binarySource({
+    fetch: async (url, request) => {
+      if (url.pathname === '/backend-api/files/download/' + assetId) {
+        lookups++;
+        return json({ status: 'success', download_url:
+          'https://chatgpt.com/backend-api/estuary/content?id=' + assetId + '&sig=fixture' });
+      }
+      assert.equal(url.pathname, '/backend-api/estuary/content');
+      const stream = imageStream(request.signal);
+      opened.resolve(stream.body);
+      return stream.response;
+    },
+  });
+  const result = source.image(assetId);
+  const body = await opened.promise;
+  await drainIO();
+  for (const bytes of [png.subarray(0, 20), png.subarray(20, 40), png.subarray(40)]) {
+    t.mock.timers.tick(8);
+    body.enqueue(bytes);
+    await drainIO();
+  }
+  body.close();
+  assert.deepEqual(new Uint8Array(await (await result).arrayBuffer()), png);
+  assert.equal(lookups, 1);
+  assert.deepEqual(updates, [{ kind: 'imageMetadata', attempt: 1 }, { kind: 'image', attempt: 1 }]);
+  t.mock.timers.tick(60);
+
+  let pendingLookups = 0;
+  const lookup = binarySource({
+    fetch: async (_url, { signal }) => {
+      pendingLookups++;
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    },
+  });
+  const outcome = assert.rejects(lookup.source.image(assetId), kind('timeout'));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    t.mock.timers.tick(5);
+    await drainIO();
+  }
+  await outcome;
+  assert.equal(pendingLookups, 3);
+  assert.deepEqual(lookup.updates.filter(update => update.delay).map(update => update.reason), ['timeout', 'timeout']);
+});
+
+test('a stalled image retries from the beginning and ignores empty chunks as progress', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const opened = deferred();
+  let attempts = 0;
+  const { source, updates } = binarySource({
+    fetch: async (_url, { signal }) => {
+      if (++attempts === 2) return new Response(png, { headers: { 'Content-Type': 'image/png' } });
+      const stream = imageStream(signal);
+      opened.resolve(stream.body);
+      return stream.response;
+    },
+  });
+  const image = source.publicImage(imageUrl);
+  const body = await opened.promise;
+  body.enqueue(png.subarray(0, 12));
+  await drainIO();
+  t.mock.timers.tick(8);
+  body.enqueue(new Uint8Array());
+  await drainIO();
+  t.mock.timers.tick(3);
+  assert.deepEqual(new Uint8Array(await (await image).arrayBuffer()), png);
+  assert.equal(attempts, 2);
+  assert.deepEqual(updates.filter(update => update.delay), [
+    { kind: 'publicImage', attempt: 1, delay: 2000, reason: 'inactivity' },
+  ]);
+});
+
+test('the image deadline bounds both progressing transfers and retry backoff', async t => {
+  await t.test('progress cannot extend the total deadline', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const opened = deferred();
+    let attempts = 0;
+    const { source, updates } = binarySource({
+      imageTimeouts: { inactivity: 10, total: 20 },
+      fetch: async (_url, { signal }) => {
+        attempts++;
+        const stream = imageStream(signal);
+        opened.resolve(stream.body);
+        return stream.response;
+      },
+    });
+    const outcome = assert.rejects(source.publicImage(imageUrl), kind('imageDeadline'));
+    const body = await opened.promise;
+    await drainIO();
+    for (const bytes of [png.subarray(0, 12), png.subarray(12, 18)]) {
+      t.mock.timers.tick(8);
+      body.enqueue(bytes);
+      await drainIO();
+    }
+    t.mock.timers.tick(4);
+    await outcome;
+    assert.equal(attempts, 1);
+    assert.deepEqual(updates, [{ kind: 'publicImage', attempt: 1 }]);
+  });
+  await t.test('the deadline interrupts Retry-After before another request', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const entered = deferred();
+    let attempts = 0;
+    const { source, updates } = binarySource({
+      fetch: async () => { attempts++; return status(429, { 'Retry-After': '7' }); },
+      wait: (ms, signal) => {
+        const waiting = pause(ms, signal);
+        entered.resolve();
+        return waiting;
+      },
+    });
+    const outcome = assert.rejects(source.publicImage(imageUrl), kind('imageDeadline'));
+    await entered.promise;
+    t.mock.timers.tick(60);
+    await outcome;
+    assert.equal(attempts, 1);
+    assert.deepEqual(updates.filter(update => update.delay), [
+      { kind: 'publicImage', attempt: 1, delay: 7000, status: 429 },
+    ]);
+  });
+});
+
+test('confirmed public access failures stop immediately and ambiguous ones get one retry', async () => {
+  for (const code of [401, 403, 404]) {
+    let attempts = 0;
+    const { source, updates } = binarySource({ fetch: async () => { attempts++; return status(code); } });
+    await assert.rejects(source.publicImage(imageUrl), { status: code });
+    assert.equal(attempts, 1);
+    assert.deepEqual(updates, [{ kind: 'publicImage', attempt: 1 }]);
+  }
+  let attempts = 0;
+  const { source, updates } = binarySource({
+    fetch: async () => { attempts++; throw new TypeError('Browser fetch failed'); },
+  });
+  await assert.rejects(source.publicImage(imageUrl), kind('network'));
+  assert.equal(attempts, 2);
+  assert.deepEqual(updates.filter(update => update.delay), [
+    { kind: 'publicImage', attempt: 1, delay: 2000, reason: 'network' },
+  ]);
 });

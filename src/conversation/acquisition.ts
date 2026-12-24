@@ -9,12 +9,16 @@ const turnCount = '25';
 const transient = new Set([408, 429, 500, 502, 503, 504]);
 const changing = new Set(['in_progress', 'pending', 'streaming']);
 
-export type RequestKind = 'session' | 'latest' | 'older' | 'check' | 'image';
+const requestTimeout = 120_000;
+const imageTimeouts = { inactivity: 120_000, total: 300_000 };
+
+export type RequestKind = 'session' | 'latest' | 'older' | 'check' | 'imageMetadata' | 'image' | 'publicImage';
 export interface RequestProgress {
   kind: RequestKind;
   attempt: number;
   delay?: number;
   status?: number;
+  reason?: 'network' | 'timeout' | 'inactivity';
 }
 
 interface Context {
@@ -27,6 +31,7 @@ interface Context {
   fetch?: typeof fetch;
   wait?: typeof pause;
   timeout?: number;
+  imageTimeouts?: typeof imageTimeouts;
 }
 
 type RecordData = Record<string, unknown>;
@@ -229,57 +234,91 @@ export function createAcquisition(context: Context) {
   }
 
   async function request<T>(
-    url: URL, kind: RequestKind, init: RequestInit & { targetAddressSpace?: 'public' }, decode: (response: Response) => Promise<T>,
+    url: URL, kind: RequestKind, init: RequestInit & { targetAddressSpace?: 'public' },
+    decode: (response: Response, onProgress: () => void) => Promise<T>,
   ): Promise<T> {
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      check();
-      context.requestProgress({ kind, attempt });
-      const timeout = new AbortController();
-      const timer = setTimeout(() => timeout.abort(), context.timeout ?? 120_000);
-      let delay = 2000 * attempt;
-      let failure: ExportError;
-      try {
-        const response = await fetchRequest(url, {
-          method: 'GET', ...init, redirect: 'manual',
-          cache: 'no-store', referrerPolicy: 'no-referrer',
-          signal: AbortSignal.any([signal, timeout.signal]),
-        });
-        if (response.type === 'opaqueredirect' || response.redirected ||
-            (init.targetAddressSpace && response.url && response.url !== url.href) ||
-            (response.status >= 300 && response.status < 400)) {
-          throw new ExportError(kind === 'session' ? 'signedOut' : 'denied');
-        }
-        if (!response.ok) {
-          delay = retryDelay(response.headers.get('Retry-After'), attempt);
-          if (response.body) void response.body.cancel().catch(() => {});
-          throw statusCode(response.status);
-        }
-        const result = await decode(response);
+    const binary = kind === 'image' || kind === 'publicImage';
+    const limits = context.imageTimeouts ?? imageTimeouts;
+    const overall = binary ? new AbortController() : undefined;
+    const lifetime = overall ? AbortSignal.any([signal, overall.signal]) : signal;
+    const deadline = overall && setTimeout(() => overall.abort(new ExportError('imageDeadline')), limits.total);
+
+    try {
+      for (let attempt = 1; attempt <= 3; attempt++) {
         check();
-        return result;
-      } catch (error) {
-        check();
-        failure = timeout.signal.aborted ? new ExportError('timeout')
-          : error instanceof ExportError ? error
-          : error instanceof TypeError ? new ExportError('network')
-          : new ExportError('schema');
-      } finally {
-        clearTimeout(timer);
+        lifetime.throwIfAborted();
+        context.requestProgress({ kind, attempt });
+        const timeout = new AbortController();
+        const attemptSignal = AbortSignal.any([lifetime, timeout.signal]);
+        const interval = binary ? limits.inactivity : context.timeout ?? requestTimeout;
+        const timeoutCode = binary ? 'imageStall' : 'timeout';
+        let timer = setTimeout(expire, interval);
+        function expire() {
+          timeout.abort(new ExportError(timeoutCode));
+        }
+        function onProgress() {
+          check();
+          attemptSignal.throwIfAborted();
+          clearTimeout(timer);
+          timer = setTimeout(expire, interval);
+        }
+
+        let delay = 2000 * attempt;
+        let failure: ExportError;
+        let receivedHeaders = false;
+        try {
+          const response = await fetchRequest(url, {
+            method: 'GET', ...init, redirect: 'manual',
+            cache: 'no-store', referrerPolicy: 'no-referrer', signal: attemptSignal,
+          });
+          receivedHeaders = true;
+          if (response.type === 'opaqueredirect' || response.redirected ||
+              (init.targetAddressSpace && response.url && response.url !== url.href) ||
+              (response.status >= 300 && response.status < 400)) {
+            if (response.body) void response.body.cancel().catch(() => {});
+            throw new ExportError(kind === 'session' ? 'signedOut' : 'denied');
+          }
+          if (!response.ok) {
+            delay = retryDelay(response.headers.get('Retry-After'), attempt);
+            if (response.body) void response.body.cancel().catch(() => {});
+            throw statusCode(response.status);
+          }
+          if (binary) onProgress();
+          const result = await decode(response, onProgress);
+          check();
+          attemptSignal.throwIfAborted();
+          return result;
+        } catch (error) {
+          check();
+          lifetime.throwIfAborted();
+          failure = timeout.signal.aborted ? new ExportError(timeoutCode)
+            : error instanceof ExportError ? error
+            : error instanceof TypeError ? new ExportError('network')
+            : new ExportError('schema');
+        } finally {
+          clearTimeout(timer);
+        }
+        const reason = failure.code === 'imageStall' ? 'inactivity'
+          : failure.code === 'timeout' ? 'timeout' : failure.code === 'network' ? 'network' : undefined;
+        const retryable = failure.status === undefined ? reason !== undefined : transient.has(failure.status);
+        // Fetch hides the difference between a connection failure and browser
+        // access restrictions. Bound retries for public requests without headers.
+        const attempts = kind === 'publicImage' && !receivedHeaders && reason === 'network' ? 2 : 3;
+        if (!retryable || attempt >= attempts || delay > 60_000) throw failure;
+        const retry: RequestProgress = { kind, attempt, delay };
+        if (failure.status !== undefined) retry.status = failure.status;
+        else if (reason) retry.reason = reason;
+        context.requestProgress(retry);
+        await wait(delay, lifetime);
       }
-      const retryable = failure.status === undefined
-        ? failure.code === 'network' || failure.code === 'timeout'
-        : transient.has(failure.status);
-      if (!retryable || attempt === 3 || delay > 60_000) throw failure;
-      context.requestProgress({
-        kind, attempt, delay, ...(failure.status === undefined ? {} : { status: failure.status }),
-      });
-      await wait(delay, signal);
+      throw new ExportError('service');
+    } finally {
+      clearTimeout(deadline);
     }
-    throw new ExportError('service');
   }
 
   function authenticated<T>(
-    path: string, kind: RequestKind, decode: (response: Response) => Promise<T>,
+    path: string, kind: RequestKind, decode: (response: Response, onProgress: () => void) => Promise<T>,
   ): Promise<T> {
     const url = new URL(path, chatOrigin);
     if (url.origin !== chatOrigin || url.username || url.password) throw new ExportError('image');
@@ -383,7 +422,7 @@ export function createAcquisition(context: Context) {
   async function image(id: string): Promise<Blob> {
     if (!fileId(id)) throw new ExportError('image');
     const params = new URLSearchParams({ conversation_id: chat.id, inline: 'false' });
-    const metadata = await get('/backend-api/files/download/' + encodeURIComponent(id) + '?' + params, 'image');
+    const metadata = await get('/backend-api/files/download/' + encodeURIComponent(id) + '?' + params, 'imageMetadata');
     const location = typeof metadata.download_url === 'string' ? URL.parse(metadata.download_url) : null;
     if (metadata.status !== 'success' || !location || location.origin !== chatOrigin ||
         location.username || location.password || location.pathname !== '/backend-api/estuary/content' ||
@@ -398,7 +437,7 @@ export function createAcquisition(context: Context) {
     const url = publicImageUrl(value);
     if (!url) throw new ExportError('image');
     const init = { credentials: 'omit', mode: 'cors', targetAddressSpace: 'public' } as const;
-    return request(url, 'image', init, readImage);
+    return request(url, 'publicImage', init, readImage);
   }
 
   return { load, verify, image, publicImage, check };
@@ -420,7 +459,7 @@ export function publicImageUrl(value: unknown): URL | undefined {
 }
 
 const imageLimit = 64 * 1024 * 1024;
-async function readImage(response: Response): Promise<Blob> {
+async function readImage(response: Response, onProgress: () => void): Promise<Blob> {
   const size = Number(response.headers.get('Content-Length'));
   const type = response.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase();
   if ((whole(size) && size > imageLimit) || !type || !response.body) {
@@ -430,15 +469,18 @@ async function readImage(response: Response): Promise<Blob> {
   const reader = response.body.getReader();
   const chunks: Uint8Array<ArrayBuffer>[] = [];
   let bytes = 0;
+  let finished = false;
   try {
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > imageLimit) {
-        await reader.cancel();
-        throw new ExportError('image');
+      if (done) {
+        finished = true;
+        break;
       }
+      if (!value.byteLength) continue;
+      onProgress();
+      bytes += value.byteLength;
+      if (bytes > imageLimit) throw new ExportError('image');
       // Fetch byte streams supply ArrayBuffer-backed chunks.
       if (value.buffer instanceof ArrayBuffer) {
         chunks.push(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
@@ -447,6 +489,7 @@ async function readImage(response: Response): Promise<Blob> {
       }
     }
   } finally {
+    if (!finished) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
   return new Blob(chunks, { type });

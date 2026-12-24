@@ -439,6 +439,28 @@ test('popup restores a running job before showing configuration and keeps the sa
     await wait();
     assert.equal(element('progress').value, 3);
     assert.equal(dom.window.document.activeElement, action);
+    for (const [request, expected] of [
+      [{ kind: 'imageMetadata', attempt: 1, delay: 2000, reason: 'timeout' }, /Image lookup timed out/],
+      [{ kind: 'image', attempt: 1, delay: 2000, reason: 'inactivity' }, /stalled while waiting for data/],
+      [{ kind: 'image', attempt: 1, delay: 7000, status: 429 }, /HTTP 429.*7 s/],
+      [{ kind: 'publicImage', attempt: 1, delay: 2000, reason: 'network' }, /connection or browser access/],
+    ]) {
+      const reply = await showRetry(request);
+      assert.match(reply, expected);
+    }
+
+    async function showRetry(request) {
+      // Exercise the same validation used by the coordinator before popup rendering.
+      const { progressFrom } = await import('../src/shared/protocol.ts');
+      const state = progressFrom({ stage: 'images', done: 3, total: 5, request });
+      assert.deepEqual(state.request, request);
+      stored = { ...stored, state };
+      onChange({ exportJob: {} });
+      await wait();
+      assert.equal(dom.window.document.activeElement, action);
+      return element('retry-detail').textContent;
+    }
+
     stored = { ...stored, state: { stage: 'completed' }, file };
     onChange({ exportJob: {} });
     await wait();

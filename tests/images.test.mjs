@@ -319,7 +319,7 @@ test('public redirects, local destinations and blocked responses stay unavailabl
   assert.equal(output.match(/\[Image unavailable\]/g)?.length, 7);
   assert.equal(output.match(/remains/g)?.length, 7);
   assert.doesNotMatch(output, /user:pass|127\.1|server\.local/);
-  assert.equal(requests.filter(url => url.startsWith(publicHost)).length, 4);
+  assert.equal(requests.filter(url => url.startsWith(publicHost)).length, 3);
   assert.doesNotMatch(requests.join('\n'), /sensitive|server\.local|insecure\.png/);
 
   const disabled = mixedExport(records, { ...options, images: false }, () => assert.fail('Images disabled'));

@@ -67,7 +67,7 @@ export function sameSource(source: BoundSource, sender: chrome.runtime.MessageSe
 
 function requestFrom(value: unknown): RequestProgress | undefined {
   const data = object(value);
-  const kind = (['session', 'latest', 'older', 'check', 'image'] as const).find(item => item === data?.kind);
+  const kind = (['session', 'latest', 'older', 'check', 'imageMetadata', 'image', 'publicImage'] as const).find(item => item === data?.kind);
   if (!kind || !whole(data?.attempt) || data.attempt < 1 || data.attempt > 3) return;
   const request: RequestProgress = { kind, attempt: data.attempt };
   if (data.delay !== undefined) {
@@ -77,6 +77,11 @@ function requestFrom(value: unknown): RequestProgress | undefined {
   if (data.status !== undefined) {
     if (!whole(data.status) || data.status < 400 || data.status > 599) return;
     request.status = data.status;
+  }
+  if (data.reason !== undefined) {
+    if (request.status !== undefined || request.delay === undefined ||
+        (data.reason !== 'network' && data.reason !== 'timeout' && data.reason !== 'inactivity')) return;
+    request.reason = data.reason;
   }
   return request;
 }
@@ -104,7 +109,8 @@ export function progressFrom(value: unknown): Progress | undefined {
     case 'processing': return { stage: 'processing' };
     case 'images': {
       const request = requestFrom(data.request);
-      if (data.request !== undefined && request?.kind !== 'image') return;
+      if (data.request !== undefined && request?.kind !== 'image' &&
+          request?.kind !== 'imageMetadata' && request?.kind !== 'publicImage') return;
       if (whole(data.done) && whole(data.total) && data.total > 0 && data.done <= data.total) {
         return { stage: 'images', done: data.done, total: data.total, ...(request ? { request } : {}) };
       }

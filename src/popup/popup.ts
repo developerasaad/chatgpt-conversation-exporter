@@ -105,13 +105,20 @@ function sizeText(value: number): string {
 function requestText(request?: RequestProgress): string {
   if (!request || request.attempt === 1 && request.delay === undefined) return '';
   const label = {
-    session: 'Session', latest: 'Latest page', older: 'Older page', check: 'Source check', image: 'Image',
+    session: 'Session', latest: 'Latest page', older: 'Older page', check: 'Source check',
+    imageMetadata: 'Image lookup', image: 'Image download', publicImage: 'Public image download',
   }[request.kind];
   if (request.delay !== undefined) {
-    return label + (request.status ? ' returned HTTP ' + request.status : ' was interrupted') +
-      '. Retrying in ' + Math.ceil(request.delay / 1000) + ' s.';
+    let outcome = ' failed';
+    if (request.status !== undefined) outcome = ' returned HTTP ' + request.status;
+    else if (request.reason === 'inactivity') outcome = ' stalled while waiting for data';
+    else if (request.reason === 'timeout') outcome = ' timed out';
+    else if (request.reason === 'network') {
+      outcome = request.kind === 'publicImage' ? ' failed (connection or browser access)' : ' failed with a network error';
+    }
+    return label + outcome + '. Retrying in ' + Math.ceil(request.delay / 1000) + ' s.';
   }
-  return label + ' request, attempt ' + request.attempt + ' of 3.';
+  return label + ' request, attempt ' + request.attempt + '.';
 }
 
 function show(next?: DisplayJob): void {

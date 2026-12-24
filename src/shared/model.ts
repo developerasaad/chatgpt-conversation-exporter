@@ -110,6 +110,8 @@ export const errors = {
   history: 'The active conversation history was incomplete or inconsistent. Try again after it finishes updating.',
   empty: 'There are no eligible messages in this range.',
   image: 'The image could not be retrieved.',
+  imageStall: 'The image stopped sending data.',
+  imageDeadline: 'The image exceeded the total download time limit.',
   size: 'The export exceeded a file or memory limit. Try a smaller range or disable images.',
   file: 'The export file could not be prepared. Try a smaller range or disable images.',
   interrupted: 'The export was interrupted. Keep the source tab open and try again.',

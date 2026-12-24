@@ -2,7 +2,7 @@
 // Licensed under the project's source-available license. See LICENSE.
 import { createCoordinator, type CoordinatorPlatform } from './controller.ts';
 import { object, text } from '../shared/model.ts';
-import { downloadPage, jobKey, popupPage, preferencesKey, type Job } from '../shared/protocol.ts';
+import { downloadPage, jobKey, popupPage, preferencesKey } from '../shared/protocol.ts';
 
 const filePageUrl = chrome.runtime.getURL(downloadPage);
 
@@ -16,7 +16,7 @@ async function fileDocumentExists(): Promise<boolean> {
 const platform: CoordinatorPlatform = {
   extensionId: chrome.runtime.id,
   popupUrl: chrome.runtime.getURL(popupPage),
-  load: async () => (await chrome.storage.session.get<{ exportJob?: Job }>(jobKey)).exportJob,
+  load: async () => (await chrome.storage.session.get(jobKey)).exportJob,
   save: job => job ? chrome.storage.session.set({ [jobKey]: job }) : chrome.storage.session.remove(jobKey),
   remember: options => chrome.storage.local.set({ [preferencesKey]: options }),
   tab: id => chrome.tabs.get(id),

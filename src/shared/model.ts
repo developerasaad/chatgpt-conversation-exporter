@@ -6,17 +6,18 @@ export const ranges = ['all', '10', '20', '50', 'custom'] as const;
 
 export type Format = typeof formats[number];
 export type Range = { kind: 'all' | '10' | '20' | '50' } | { kind: 'custom'; count: string };
-export const imageCategories = ['uploaded', 'generated', 'referenced'] as const;
-export type ImageSelection = Record<Asset['category'], boolean>;
+export const fileCategories = ['attachments', 'generated', 'web'] as const;
+export type FileCategory = typeof fileCategories[number];
+export type FileSelection = Record<FileCategory, boolean>;
 
 export interface Options {
   format: Format;
   range: Range;
-  images: ImageSelection;
+  files: FileSelection;
 }
 
 export const defaults: Options = {
-  format: 'txt', range: { kind: 'all' }, images: { uploaded: false, generated: false, referenced: false },
+  format: 'txt', range: { kind: 'all' }, files: { attachments: false, generated: false, web: false },
 };
 
 export function object(value: unknown): Record<string, unknown> | undefined {
@@ -38,30 +39,37 @@ export function customCount(value: unknown): number | undefined {
   return whole(count) && count > 0 ? count : undefined;
 }
 
+function fileSelection(value: unknown): FileSelection | undefined {
+  const { attachments, generated, web } = object(value) ?? {};
+  if (typeof attachments !== 'boolean' || typeof generated !== 'boolean' || typeof web !== 'boolean') return;
+  return { attachments, generated, web };
+}
+
 export function optionsFrom(value: unknown): Options | undefined {
   const data = object(value);
   const range = object(data?.range);
   const format = formats.find(item => item === data?.format);
   const kind = ranges.find(item => item === range?.kind);
-  const { uploaded, generated, referenced } = object(data?.images) ?? {};
-  if (!format || !kind || typeof uploaded !== 'boolean' ||
-      typeof generated !== 'boolean' || typeof referenced !== 'boolean') return;
-  const images = { uploaded, generated, referenced };
-  if (kind !== 'custom') return { format, range: { kind }, images };
+  const files = fileSelection(data?.files);
+  if (!format || !kind || !files || Object.hasOwn(data ?? {}, 'images')) return;
+  if (kind !== 'custom') return { format, range: { kind }, files };
   const count = customCount(range?.count);
-  return count === undefined ? undefined : { format, range: { kind, count: String(count) }, images };
+  return count === undefined ? undefined : { format, range: { kind, count: String(count) }, files };
 }
 
 export function preferencesFrom(value: unknown): Options | undefined {
   const data = object(value);
-  const enabled = data?.images === true;
-  return optionsFrom(data) ?? optionsFrom({
-    ...data, images: { uploaded: enabled, generated: enabled, referenced: enabled },
-  });
+  const legacy = data?.images;
+  const old = object(legacy);
+  const files = data && Object.hasOwn(data, 'files') ? fileSelection(data.files) :
+    typeof legacy === 'boolean' ? { attachments: false, generated: legacy, web: legacy } :
+    typeof old?.uploaded === 'boolean' && typeof old.generated === 'boolean' && typeof old.referenced === 'boolean'
+      ? { attachments: false, generated: old.generated, web: old.referenced } : undefined;
+  return optionsFrom({ format: data?.format, range: data?.range, files: files ?? defaults.files });
 }
 
-export function includesImages(selection: ImageSelection): boolean {
-  return imageCategories.some(category => selection[category]);
+export function includesFiles(selection: FileSelection): boolean {
+  return fileCategories.some(category => selection[category]);
 }
 
 export function rangeCount(range: Range): number | undefined {
@@ -87,12 +95,29 @@ export interface Marker extends PartPlacement {
   reason: 'omitted' | 'unavailable' | 'unsupported';
   description?: string;
 }
-export interface ImageReference extends PartPlacement { type: 'image'; path: string }
-export type Part = TextPart | Marker | ImageReference;
-export interface Asset extends PartPlacement {
-  type: 'asset';
-  category: typeof imageCategories[number];
+export interface FileReference extends PartPlacement {
+  type: 'file';
+  category: FileCategory;
+  path: string;
+  name: string;
+  mediaType?: string;
+  presentation: 'image' | 'link';
+}
+export interface CollectedFile {
+  category: FileCategory;
+  path: string;
+  blob: Blob;
+  mediaType?: string;
+  presentation: FileReference['presentation'];
+}
+export type Part = TextPart | Marker | FileReference;
+export interface FileCandidate extends PartPlacement {
+  type: 'candidate';
+  category: FileCategory;
   id?: string;
+  name?: string;
+  mediaType?: string;
+  size?: number;
   url?: string;
   rendition?: string;
   preview?: string;
@@ -100,7 +125,7 @@ export interface Asset extends PartPlacement {
   caption?: string;
   provenance?: string;
 }
-export type SourcePart = TextPart | Marker | Asset;
+export type SourcePart = TextPart | Marker | FileCandidate;
 
 export interface Message<P = Part> { role: Role; parts: P[] }
 export interface Exchange<P = Part> { user: Message<P> | null; assistants: Message<P>[] }
@@ -129,11 +154,12 @@ export const errors = {
   schema: 'ChatGPT returned an unrecognized conversation format. No file was created.',
   history: 'The active conversation history was incomplete or inconsistent. Try again after it finishes updating.',
   empty: 'There are no eligible messages in this range.',
-  image: 'The image could not be retrieved.',
-  imageStall: 'The image stopped sending data.',
-  imageDeadline: 'The image exceeded the total download time limit.',
-  size: 'The export exceeded a file or memory limit. Try a smaller range or disable images.',
-  file: 'The export file could not be prepared. Try a smaller range or disable images.',
+  unavailable: 'The file could not be retrieved.',
+  oversized: 'The file exceeds the 64 MiB limit.',
+  fileStall: 'The file stopped sending data.',
+  fileDeadline: 'The file exceeded the total download time limit.',
+  size: 'The export exceeded a file or memory limit. Try a smaller range or turn off some file categories.',
+  file: 'The export file could not be prepared. Try a smaller range or turn off some file categories.',
   interrupted: 'The export was interrupted. Keep the source tab open and try again.',
   download: 'Chrome could not finish the download. Check its Downloads page and try again.',
 } as const;
@@ -180,28 +206,45 @@ export async function yieldToBrowser(signal: AbortSignal): Promise<void> {
 }
 
 export const fileLimit = 256 * 1024 * 1024;
+export const individualFileLimit = 64 * 1024 * 1024;
+export const archiveEntryLimit = 65_535;
+
+const unsafeCharacters = /[\\/:*?"<>|\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/u;
+const reservedName = /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i;
+const encoder = new TextEncoder();
+const filenameLimit = 180;
+
+export function cleanBasename(value: string): string {
+  return value.normalize('NFC').replace(new RegExp(unsafeCharacters.source, 'gu'), '')
+    .trim().replace(/^\.+|[. ]+$/g, '').trim();
+}
+
+export function portableBasename(value: string, suffix: string, fallback: string): string {
+  if (value && safeBasename(value + suffix)) return value + suffix;
+  let base = '';
+  let bytes = encoder.encode(suffix).length;
+  for (const character of value) {
+    bytes += encoder.encode(character).length;
+    if (bytes > filenameLimit) break;
+    base += character;
+  }
+  base = base.replace(/[. ]+$/g, '');
+  return (base && !reservedName.test(base + suffix) ? base : fallback) + suffix;
+}
+
+export function safeBasename(value: string): boolean {
+  return Boolean(value) && value === value.normalize('NFC') && value === value.trim() &&
+    encoder.encode(value).byteLength <= filenameLimit && !value.startsWith('.') &&
+    !value.endsWith('.') && !unsafeCharacters.test(value) && !reservedName.test(value);
+}
 
 export function filename(title: string, range: Range, extension: Format | 'zip'): string {
   const count = rangeCount(range);
   const suffix = (count === undefined ? '' : '-last-' + count) + '.' + extension;
-  let base = title.normalize('NFC').replace(/[\\/:*?"<>|\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, '')
-    .trim().replace(/^\.+|[. ]+$/g, '').trim();
-  const encoder = new TextEncoder();
-  let shortened = '';
-  let bytes = 0;
-  for (const character of base) {
-    bytes += encoder.encode(character).byteLength;
-    if (bytes + suffix.length > 180) break;
-    shortened += character;
-  }
-  base = shortened.trimEnd().replace(/[. ]+$/g, '');
-  if (!base || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(base)) base = 'ChatGPT';
-  return base + suffix;
+  const base = cleanBasename(title);
+  return portableBasename(reservedName.test(base) ? '' : base, suffix, 'ChatGPT');
 }
 
 export function safeFilename(value: unknown): value is string {
-  return typeof value === 'string' && /\.(?:txt|md|json|html|zip)$/.test(value) &&
-    new TextEncoder().encode(value).byteLength <= 180 && !value.startsWith('.') &&
-    !/[\\/:*?"<>|\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value) &&
-    !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(value);
+  return typeof value === 'string' && /\.(?:txt|md|json|html|zip)$/.test(value) && safeBasename(value);
 }

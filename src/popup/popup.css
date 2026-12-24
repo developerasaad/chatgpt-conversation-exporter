@@ -79,7 +79,7 @@ select { cursor: pointer; min-width: 0; }
 #custom { width: 72px; padding-inline: 8px; }
 #form-error { margin-top: -8px; }
 #custom[aria-invalid="true"] { border-color: var(--error); }
-.image-options { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.file-options { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .checkbox { display: flex; align-items: center; gap: 6px; min-height: 24px; font-size: 13px; cursor: pointer; }
 .checkbox input { flex: none; width: 16px; height: 16px; accent-color: #18181b; margin: 0; cursor: pointer; }
 button {

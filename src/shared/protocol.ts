@@ -1,13 +1,22 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
-import type { RequestProgress } from '../conversation/acquisition.ts';
-import type { Warnings } from '../export/images.ts';
-import { fileLimit, object, safeFilename, savedChat, text, whole, type ErrorCode } from './model.ts';
+import type { FileWarnings } from '../export/files.ts';
+import { archiveEntryLimit, errorCode, fileLimit, object, safeFilename, savedChat, text, whole, type ErrorCode } from './model.ts';
+
+const requestKinds = ['session', 'latest', 'older', 'check', 'fileMetadata', 'fileBytes', 'publicImage'] as const;
+export type RequestKind = typeof requestKinds[number];
+export interface RequestProgress {
+  kind: RequestKind;
+  attempt: number;
+  delay?: number;
+  status?: number;
+  reason?: 'network' | 'timeout' | 'inactivity';
+}
 
 export type Progress =
   | { stage: 'retrieving'; pages: number; records: number; request?: RequestProgress }
   | { stage: 'processing' }
-  | { stage: 'images'; done: number; total: number; request?: RequestProgress }
+  | { stage: 'files'; done: number; total: number; request?: RequestProgress }
   | { stage: 'formatting'; packaging?: true; checking?: true; request?: RequestProgress };
 
 export interface FileInfo {
@@ -15,8 +24,8 @@ export interface FileInfo {
   size: number;
   exchanges: number;
   messages: number;
-  images: number;
-  warnings: Warnings;
+  files: number;
+  warnings: FileWarnings;
 }
 export interface Source { tabId: number; url: string; documentId?: string }
 export interface BoundSource extends Source { documentId: string }
@@ -30,6 +39,7 @@ export type JobState =
   | { stage: 'cancelled' };
 
 export interface Job {
+  schema: 2;
   id: string;
   source: Source;
   state: JobState;
@@ -67,7 +77,7 @@ export function sameSource(source: BoundSource, sender: chrome.runtime.MessageSe
 
 function requestFrom(value: unknown): RequestProgress | undefined {
   const data = object(value);
-  const kind = (['session', 'latest', 'older', 'check', 'imageMetadata', 'image', 'publicImage'] as const).find(item => item === data?.kind);
+  const kind = requestKinds.find(item => item === data?.kind);
   if (!kind || !whole(data?.attempt) || data.attempt < 1 || data.attempt > 3) return;
   const request: RequestProgress = { kind, attempt: data.attempt };
   if (data.delay !== undefined) {
@@ -93,6 +103,8 @@ export function progressFrom(value: unknown): Progress | undefined {
     case 'formatting': {
       const request = requestFrom(data.request);
       if (data.request !== undefined && !request) return;
+      if (request && (data.stage === 'retrieving' ? !['session', 'latest', 'older'].includes(request.kind)
+        : request.kind !== 'check' || data.checking !== true)) return;
       if (data.stage === 'retrieving') {
         if (whole(data.pages) && whole(data.records)) return {
           stage: 'retrieving', pages: data.pages, records: data.records, ...(request ? { request } : {}),
@@ -107,12 +119,12 @@ export function progressFrom(value: unknown): Progress | undefined {
       };
     }
     case 'processing': return { stage: 'processing' };
-    case 'images': {
+    case 'files': {
       const request = requestFrom(data.request);
-      if (data.request !== undefined && request?.kind !== 'image' &&
-          request?.kind !== 'imageMetadata' && request?.kind !== 'publicImage') return;
+      if (data.request !== undefined && request?.kind !== 'fileBytes' &&
+          request?.kind !== 'fileMetadata' && request?.kind !== 'publicImage') return;
       if (whole(data.done) && whole(data.total) && data.total > 0 && data.done <= data.total) {
-        return { stage: 'images', done: data.done, total: data.total, ...(request ? { request } : {}) };
+        return { stage: 'files', done: data.done, total: data.total, ...(request ? { request } : {}) };
       }
       return;
     }
@@ -125,11 +137,56 @@ export function fileFrom(value: unknown): FileInfo | undefined {
   const warnings = object(data?.warnings);
   if (!safeFilename(data?.name) || !whole(data.size) || data.size === 0 || data.size > fileLimit ||
       !whole(data.exchanges) || !whole(data.messages) || data.messages === 0 || data.exchanges > data.messages ||
-      !whole(data.images) || (data.images > 0) !== data.name.endsWith('.zip') ||
-      !whole(warnings?.missing) || !whole(warnings.unsupported) || !whole(warnings.placement) || (warnings.preview !== undefined && !whole(warnings.preview))) return;
+      !whole(data.files) || data.files >= archiveEntryLimit || (data.files > 0) !== data.name.endsWith('.zip') ||
+      !whole(warnings?.missing) || !whole(warnings.unsupported) || !whole(warnings.placement) ||
+      !whole(warnings.oversized) || warnings.oversized > warnings.missing ||
+      !whole(warnings.preview) || !whole(warnings.rendition) || warnings.preview + warnings.rendition > data.files) return;
   return {
-    name: data.name, size: data.size, exchanges: data.exchanges, messages: data.messages, images: data.images,
-    warnings: { missing: warnings.missing, unsupported: warnings.unsupported, placement: warnings.placement, preview: warnings.preview ?? 0 },
+    name: data.name, size: data.size, exchanges: data.exchanges, messages: data.messages, files: data.files,
+    warnings: {
+      missing: warnings.missing, unsupported: warnings.unsupported, placement: warnings.placement,
+      oversized: warnings.oversized, preview: warnings.preview, rendition: warnings.rendition,
+    },
+  };
+}
+
+export function storedJob(value: unknown): Job | undefined {
+  const data = object(value);
+  const binding = object(data?.source);
+  const chat = savedChat(binding?.url);
+  if (!jobId(data?.id) || !whole(binding?.tabId) || !chat) return;
+  const source = boundSource(binding) ?? { tabId: binding.tabId, url: chat.url };
+  const file = fileFrom(data.file);
+  const raw = object(data.state);
+  if (data.schema !== 2 && ['completed', 'warnings', 'failed', 'cancelled'].some(stage => stage === raw?.stage)) return;
+  let state: JobState | undefined;
+  if (data.schema === 2 && (data.file === undefined || file)) {
+    switch (raw?.stage) {
+      case 'validating':
+      case 'cancelled': state = { stage: raw.stage }; break;
+      case 'completed':
+      case 'warnings':
+        if (file) state = { stage: raw.stage };
+        break;
+      case 'failed':
+        if (errorCode(raw.error)) state = { stage: 'failed', error: raw.error };
+        break;
+      case 'downloading': {
+        const url = text(raw.url);
+        if (file && url?.startsWith('blob:chrome-extension://') &&
+            (raw.browserId === undefined || whole(raw.browserId)) &&
+            (raw.cancelling === undefined || raw.cancelling === true)) {
+          state = { stage: 'downloading', url, ...(whole(raw.browserId) ? { browserId: raw.browserId } : {}),
+            ...(raw.cancelling ? { cancelling: true } : {}) };
+        }
+        break;
+      }
+      default: state = progressFrom(raw);
+    }
+  }
+  return {
+    schema: 2, id: data.id, source, state: state ?? { stage: 'failed', error: 'interrupted' },
+    ...(state && file ? { file } : {}),
   };
 }
 

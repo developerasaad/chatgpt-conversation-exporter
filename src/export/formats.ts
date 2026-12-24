@@ -2,9 +2,9 @@
 // Licensed under the project's source-available license. See LICENSE.
 import createDOMPurify, { type WindowLike } from 'dompurify';
 import MarkdownIt, { type Token } from 'markdown-it';
-import { imagePath } from './images.ts';
+import { archiveUrl } from './files.ts';
 import { ExportError, messages, yieldToBrowser, type Conversation, type Format,
-  object, text, whole, type Marker, type Message } from '../shared/model.ts';
+  object, text, whole, type CollectedFile, type FileReference, type Marker, type Message } from '../shared/model.ts';
 
 const markdown = new MarkdownIt({ html: false });
 const markdownBoundary = new MarkdownIt({ html: true });
@@ -101,17 +101,26 @@ function safeLink(value: string): boolean {
 
 // Parse links even when they can only be represented as literal destinations.
 markdown.validateLink = () => true;
-markdown.renderer.rules.link_open = (tokens, index, options, _env, renderer) => {
+function localPresentation(files: unknown, value: string): unknown {
+  return files instanceof Map ? object(files.get(value))?.presentation : undefined;
+}
+
+type ArchiveFiles = ReadonlyMap<string, Pick<CollectedFile, 'path' | 'presentation'>>;
+
+markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
   const token = tokens[index];
   if (!token) return '';
-  return safeLink(String(token.attrGet('href') ?? '')) ? renderer.renderToken(tokens, index, options) : '<span>';
+  const href = String(token.attrGet('href') ?? '');
+  const local = localPresentation(env?.localFiles, href) === 'link';
+  if (local) token.attrSet('download', '');
+  return safeLink(href) || local ? renderer.renderToken(tokens, index, options) : '<span>';
 };
-markdown.renderer.rules.link_close = (tokens, index) => {
+markdown.renderer.rules.link_close = (tokens, index, _options, env) => {
   for (let cursor = index - 1; cursor >= 0; cursor--) {
     const opening = tokens[cursor];
     if (opening?.type === 'link_open') {
       const url = String(opening.attrGet('href') ?? '');
-      return safeLink(url) ? '</a>' : '</span> (' + escape(url) + ')';
+      return safeLink(url) || localPresentation(env?.localFiles, url) === 'link' ? '</a>' : '</span> (' + escape(url) + ')';
     }
   }
   return '';
@@ -246,14 +255,14 @@ function literalImage(token?: Token): string {
 markdown.renderer.rules.image = (tokens, index, options, env, renderer) => {
   const token = tokens[index];
   const path = String(token?.attrGet('src') ?? '');
-  if (token && env?.localImages instanceof Set && env.localImages.has(path) && imagePath(path)) {
-    token.attrSet('alt', token.content || 'Image');
+  if (token && localPresentation(env?.localFiles, path) === 'image') {
+    token.attrSet('alt', renderer.renderInlineAsText(token.children ?? [], options, env) || 'Image');
     return renderer.renderToken(tokens, index, options);
   }
   return escape(literalImage(token));
 };
 
-function inlineText(tokens: Token[], localImages?: Set<string>): string {
+function inlineText(tokens: Token[], localFiles?: ArchiveFiles): string {
   let result = '';
   const links: { href: string; title: string | null; start: number }[] = [];
   for (const token of tokens) {
@@ -273,14 +282,19 @@ function inlineText(tokens: Token[], localImages?: Set<string>): string {
       case 'link_close': {
         const link = links.pop();
         if (link) {
-          if (result.slice(link.start) !== link.href) result += ' (' + link.href + ')';
-          if (link.title) result += ' "' + link.title + '"';
+          const file = localFiles?.get(link.href);
+          if (file?.presentation === 'link') result = result.slice(0, link.start) + '[File: ' + file.path + ']';
+          else {
+            if (result.slice(link.start) !== link.href) result += ' (' + link.href + ')';
+            if (link.title) result += ' "' + link.title + '"';
+          }
         }
         break;
       }
       case 'image':
         const path = String(token.attrGet('src') ?? '');
-        result += localImages?.has(path) ? '[Image: ' + path + ']' : literalImage(token);
+        const file = localFiles?.get(path);
+        result += file?.presentation === 'image' ? '[Image: ' + file.path + ']' : literalImage(token);
         break;
       default:
         result += token.content;
@@ -289,7 +303,7 @@ function inlineText(tokens: Token[], localImages?: Set<string>): string {
   return result;
 }
 
-export function plainText(source: string, localImages?: Set<string>): string {
+export function plainText(source: string, localFiles?: ArchiveFiles): string {
   const lines = source.split(/\r\n|\r|\n/);
   const edits: { start: number; end: number; lines: string[] }[] = [];
   const tokens = markdown.parse(source, {});
@@ -305,7 +319,7 @@ export function plainText(source: string, localImages?: Set<string>): string {
         const cell = tokens[index];
         if (cell?.type === 'table_close') break;
         if (cell?.type === 'tr_open') cells = [];
-        if (cell?.type === 'inline') cells.push(inlineText(cell.children ?? [], localImages));
+        if (cell?.type === 'inline') cells.push(inlineText(cell.children ?? [], localFiles));
         if (cell?.type === 'tr_close') {
           columns ||= cells.length;
           rows.push('| ' + cells.join(' | ') + ' |');
@@ -326,7 +340,7 @@ export function plainText(source: string, localImages?: Set<string>): string {
       edits.push({ start, end, lines: body });
     } else if (token.type === 'inline' && token.children) {
       const original = token.content.split('\n');
-      const converted = inlineText(token.children, localImages).split('\n');
+      const converted = inlineText(token.children, localFiles).split('\n');
       const replacement = lines.slice(start, end);
       const heading = tokens[index - 1]?.type === 'heading_open';
       if (original.length !== converted.length) continue;
@@ -357,13 +371,13 @@ export function plainText(source: string, localImages?: Set<string>): string {
   return output.join('\n');
 }
 
-function safeMarkdown(source: string, localImages: Set<string>, preserveLiteral: boolean): string {
+function safeMarkdown(source: string, localFiles: ArchiveFiles, preserveLiteral: boolean): string {
   const automaticAsset = /<(?:img|image|source|input|video|audio|object|embed|iframe|link)\b[^<>]*>/gi;
   if (!source.includes('![') && !automaticAsset.test(source)) return source;
   const { code, images } = markdownSource(source);
   const original = source;
   for (const image of images.toReversed()) {
-    if (!localImages.has(image.url)) {
+    if (localFiles.get(image.url)?.presentation !== 'image') {
       const replacement = preserveLiteral ? '\\' + source.slice(image.start, image.end)
         : '[Image unavailable]' + (image.caption ? ' (' + markdownLiteral(image.caption) + ')' : '');
       source = source.slice(0, image.start) + replacement + source.slice(image.end);
@@ -402,10 +416,9 @@ function closeMarkdown(source: string): string {
   return source;
 }
 
-function marker(part: Marker): string {
-  if (part.reason === 'omitted') return '[' + (part.description ?? 'Image omitted — image export disabled') + ']';
-  if (part.reason === 'unavailable') return '[Image unavailable]';
-  return '[' + (part.description ?? 'Unsupported message content') + ']';
+function markerDescription(part: Marker): string {
+  return part.description ?? (part.reason === 'omitted' ? 'File omitted'
+    : part.reason === 'unavailable' ? 'File unavailable' : 'Unsupported message content');
 }
 
 function roleLabel(message: Message): string {
@@ -413,30 +426,41 @@ function roleLabel(message: Message): string {
 }
 
 function markdownLiteral(value: string): string {
-  return value.replace(/[!\[\]*_<>|~`\\]/g, '\\$&').replace(/[\r\n]+/g, ' ');
+  // Bracket escapes would also be interpreted as math delimiters.
+  return value.replace(/[&\[\]]/g, character => '&#' + character.charCodeAt(0) + ';')
+    .replace(/[!*_<>|~`\\]/g, '\\$&').replace(/[\r\n]+/g, ' ');
 }
 
-function messageBody(message: Message, format: 'txt' | 'md' | 'html'): string {
+function referenceUrl(part: FileReference, archive: ArchiveFiles): string {
+  const url = archiveUrl(part.path, part.category);
+  if (archive.get(url)?.presentation !== part.presentation) throw new ExportError('file');
+  return url;
+}
+
+function messageBody(message: Message, format: 'txt' | 'md' | 'html', archive: ArchiveFiles): string {
   const blocks: string[] = [];
   let source = '';
-  const localImages = new Set<string>();
+  const localFiles = new Map<string, FileReference>();
   function flush() {
     if (!source) return;
-    blocks.push(format === 'html' ? markdown.render(source, { localImages })
-      : format === 'txt' ? plainText(source, localImages) : closeMarkdown(safeMarkdown(source, localImages, message.role === 'user')));
+    blocks.push(format === 'html' ? markdown.render(source, { localFiles })
+      : format === 'txt' ? plainText(source, localFiles)
+      : closeMarkdown(safeMarkdown(source, localFiles, message.role === 'user')));
     source = '';
+    localFiles.clear();
   }
   for (const part of message.parts) {
     if (!part.join) flush();
     if (part.type === 'text') {
       source += part.literal ? markdownLiteral(part.text) : part.text;
-    } else if (part.type === 'image') {
-      if (!imagePath(part.path)) throw new ExportError('file');
-      localImages.add(part.path);
-      source += '![Image](' + part.path + ')';
+    } else if (part.type === 'file') {
+      const url = referenceUrl(part, archive);
+      localFiles.set(url, part);
+      source += (part.presentation === 'image' ? '!' : '') + '[' + markdownLiteral(part.name) + '](' + url + ')';
     } else {
-      const content = marker(part);
-      source += part.join || format === 'html' ? '\\' + content : content;
+      const content = markdownLiteral(markerDescription(part));
+      source += format === 'md' ? (part.join ? '\\[' : '[') + content + ']'
+        : '&#91;' + content + '&#93;';
     }
   }
   flush();
@@ -455,16 +479,20 @@ img{max-width:100%;height:auto}.math{white-space:pre-wrap}.marker{color:#52525b}
 `.trim();
 
 export async function formatDocument(
-  conversation: Conversation, format: Format, signal: AbortSignal, htmlWindow?: WindowLike,
+  conversation: Conversation, format: Format, signal: AbortSignal, htmlWindow?: WindowLike, files: CollectedFile[] = [],
 ): Promise<Blob> {
   signal.throwIfAborted();
+  const archive = new Map(files.map(file => [archiveUrl(file.path, file.category), file]));
   const chunks: string[] = [];
   let index = 0;
   if (format === 'json') {
-    chunks.push('{\n  "schemaVersion": 1,\n  "title": ' + JSON.stringify(conversation.title) + ',\n  "exchanges": [\n');
+    chunks.push('{\n  "schemaVersion": 2,\n  "title": ' + JSON.stringify(conversation.title) + ',\n  "exchanges": [\n');
     for (const exchange of conversation.exchanges) {
       if (index % 64 === 0) await yieldToBrowser(signal);
       if (index++) chunks.push(',\n');
+      for (const message of messages({ title: conversation.title, exchanges: [exchange] })) {
+        for (const part of message.parts) if (part.type === 'file') referenceUrl(part, archive);
+      }
       chunks.push('    ' + JSON.stringify(exchange, (key, value) => key === 'join' || key === 'literal' ? undefined : value, 2).replaceAll('\n', '\n    '));
     }
     chunks.push('\n  ]\n}\n');
@@ -472,9 +500,18 @@ export async function formatDocument(
     if (!htmlWindow) throw new ExportError('file');
     const purifier = createDOMPurify(htmlWindow);
     if (!purifier.isSupported) throw new ExportError('file');
-    purifier.addHook('uponSanitizeAttribute', (_node, attribute) => {
-      if (attribute.attrName === 'src') attribute.keepAttr = imagePath(attribute.attrValue);
-      if (attribute.attrName === 'href') attribute.keepAttr = safeLink(attribute.attrValue);
+    purifier.addHook('uponSanitizeAttribute', (node, attribute) => {
+      if (attribute.attrName === 'src') {
+        attribute.keepAttr = node.nodeName === 'IMG' && archive.get(attribute.attrValue)?.presentation === 'image';
+      }
+      if (attribute.attrName === 'href') {
+        attribute.keepAttr = node.nodeName === 'A' &&
+          (safeLink(attribute.attrValue) || archive.get(attribute.attrValue)?.presentation === 'link');
+      }
+      if (attribute.attrName === 'download') {
+        attribute.keepAttr = node.nodeName === 'A' &&
+          archive.get(node.getAttribute('href') ?? '')?.presentation === 'link';
+      }
     });
     chunks.push('<!doctype html>\n<html lang="en"><head><meta charset="utf-8">\n',
       '<meta http-equiv="Content-Security-Policy" content="' + escape(htmlPolicy) + '">\n',
@@ -484,11 +521,11 @@ export async function formatDocument(
     for (const message of messages(conversation)) {
       if (index++ % 32 === 0) await yieldToBrowser(signal);
       const safe = purifier.sanitize('<section><h2>' + roleLabel(message) + '</h2><div dir="auto">' +
-        messageBody(message, format) + '</div></section>', {
+        messageBody(message, format, archive) + '</div></section>', {
         ALLOWED_TAGS: ['section', 'div', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr',
           'a', 'strong', 'em', 's', 'blockquote', 'pre', 'code', 'ul', 'ol', 'li', 'table', 'thead',
           'tbody', 'tr', 'th', 'td', 'img'],
-        ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'start', 'class', 'dir'],
+        ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'start', 'class', 'dir', 'download'],
         ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false,
       });
       chunks.push(safe + '\n');
@@ -500,7 +537,7 @@ export async function formatDocument(
       if (index++) chunks.push(format === 'md' ? '\n\n---\n\n' : '\n\n');
       const label = roleLabel(message);
       chunks.push(format === 'md' ? '## ' + label + '\n\n' : label + ':\n',
-        messageBody(message, format));
+        messageBody(message, format, archive));
     }
     chunks.push('\n');
   }

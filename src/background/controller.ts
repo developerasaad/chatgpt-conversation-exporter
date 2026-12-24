@@ -5,7 +5,7 @@ import {
   type ErrorCode, type Options,
 } from '../shared/model.ts';
 import {
-  active, boundSource, display, fileFrom, jobId, progressFrom, sameSource,
+  active, boundSource, display, fileFrom, jobId, progressFrom, sameSource, storedJob,
   type BoundSource, type Job, type JobState,
 } from '../shared/protocol.ts';
 
@@ -20,7 +20,7 @@ interface DownloadItem {
 export interface CoordinatorPlatform {
   extensionId: string;
   popupUrl: string;
-  load(): Promise<Job | undefined>;
+  load(): Promise<unknown>;
   save(job?: Job): Promise<void>;
   remember(options: Options): Promise<void>;
   tab(tabId: number): Promise<Pick<chrome.tabs.Tab, 'url' | 'pendingUrl' | 'active' | 'discarded'>>;
@@ -38,8 +38,8 @@ export interface CoordinatorPlatform {
 const acceptedStages: Record<string, string[]> = {
   validating: ['retrieving'],
   retrieving: ['retrieving', 'processing'],
-  processing: ['images', 'formatting'],
-  images: ['images', 'formatting'],
+  processing: ['files', 'formatting'],
+  files: ['files', 'formatting'],
   formatting: ['formatting'],
 };
 
@@ -57,7 +57,11 @@ export function createCoordinator(platform: CoordinatorPlatform) {
   function enqueue<T>(run: () => Promise<T>): Promise<T> {
     const pending = queue.then(async () => {
       if (!initialized) {
-        current = await platform.load();
+        const stored = await platform.load();
+        current = storedJob(stored);
+        if (stored !== undefined && (!current || current.state.stage === 'failed' && current.state.error === 'interrupted')) {
+          await platform.save(current);
+        }
         await restore();
         initialized = true;
       }
@@ -91,7 +95,7 @@ export function createCoordinator(platform: CoordinatorPlatform) {
 
   async function finish(state: JobState, job: Job): Promise<void> {
     const { id, source, file } = job;
-    await save({ id, source, state, ...(file ? { file } : {}) });
+    await save({ schema: 2, id, source, state, ...(file ? { file } : {}) });
     if (cancelIntent === id) cancelIntent = undefined;
     if (invalidSource === id) invalidSource = undefined;
     await platform.closeFile().catch(() => {});
@@ -155,7 +159,7 @@ export function createCoordinator(platform: CoordinatorPlatform) {
       return rejected('unsupported');
     }
     const job: Job = {
-      id: platform.newId(), source: { tabId: data.tabId, url: chat.url }, state: { stage: 'validating' },
+      schema: 2, id: platform.newId(), source: { tabId: data.tabId, url: chat.url }, state: { stage: 'validating' },
     };
     await save(job);
     try {
@@ -289,8 +293,9 @@ export function createCoordinator(platform: CoordinatorPlatform) {
         if (!progress || !acceptedStages[job.state.stage]?.includes(progress.stage)) return rejected('options');
         if ((job.state.stage === 'retrieving' && progress.stage === 'retrieving' &&
             (progress.pages < job.state.pages || progress.records < job.state.records)) ||
-            (job.state.stage === 'images' && progress.stage === 'images' &&
-            (progress.done < job.state.done || progress.total !== job.state.total))) return rejected('options');
+            (job.state.stage === 'files' && (progress.stage === 'files'
+            ? progress.done < job.state.done || progress.total !== job.state.total
+            : job.state.done !== job.state.total))) return rejected('options');
         await save({ ...job, state: progress });
         return ok;
       }

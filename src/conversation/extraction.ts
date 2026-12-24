@@ -1,18 +1,16 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import { markdownSource, type SourceSpan } from '../export/formats.ts';
-import { checkMessageStatus, fileId, messageRecord, publicImageUrl } from './acquisition.ts';
+import { checkMessageStatus, fileId, mediaType, messageRecord, publicImageUrl } from './acquisition.ts';
 import {
   ExportError, messages, object, rangeCount, text, whole, yieldToBrowser,
-  type Asset, type Conversation, type Exchange, type Message, type Range, type SourcePart,
+  type FileCandidate, type Conversation, type Exchange, type Message, type Range, type SourcePart,
 } from '../shared/model.ts';
 
 const internalTypes = new Set([
   'user_editable_context', 'model_editable_context', 'thoughts', 'reasoning_recap',
   'tether_browsing_display', 'tether_browsing_code', 'execution_output', 'system_error',
 ]);
-const attachmentTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp',
-  'image/heic', 'image/heif', 'image/tiff', 'image/svg+xml']);
 const unsupportedParts = new Map([
   ['audio_asset_pointer', 'Audio content is not supported'],
   ['audio_transcription', 'Audio content is not supported'],
@@ -38,9 +36,48 @@ function nativeId(value: unknown): string | undefined {
   return fileId(id) ? id : undefined;
 }
 
-function nativeAsset(value: unknown, category: Asset['category']): Asset {
+function nativeCandidate(value: unknown, category: FileCandidate['category']): FileCandidate {
   const id = nativeId(value);
-  return { type: 'asset', category, ...(id ? { id } : {}) };
+  return { type: 'candidate', category, ...(id ? { id } : {}) };
+}
+
+function attachmentDetails(value: Record<string, unknown>, size: unknown): Pick<FileCandidate, 'name' | 'mediaType' | 'size'> {
+  const name = text(value.name);
+  const type = mediaType(value.mime_type);
+  return { ...(name ? { name } : {}), ...(type ? { mediaType: type } : {}), ...(whole(size) ? { size } : {}) };
+}
+
+function attachmentPointer(value: Record<string, unknown>): FileCandidate {
+  return { ...nativeCandidate(value.asset_pointer, 'attachments'), ...attachmentDetails(value, value.size_bytes) };
+}
+
+function addAttachments(parts: SourcePart[], value: unknown): void {
+  if (!Array.isArray(value)) throw new ExportError('schema');
+  const inline = new Map<string, FileCandidate[]>();
+  for (const part of parts) {
+    if (part.type !== 'candidate' || part.category !== 'attachments' || !part.id) continue;
+    const occurrences = inline.get(part.id);
+    if (occurrences) occurrences.push(part);
+    else inline.set(part.id, [part]);
+  }
+  const associated = new Set<string>();
+  for (const raw of value) {
+    const occurrence = object(raw);
+    if (!occurrence) throw new ExportError('schema');
+    const id = fileId(occurrence.id) ? occurrence.id : undefined;
+    const details = attachmentDetails(occurrence, occurrence.size);
+    if (id) {
+      const pointers = inline.get(id);
+      if (pointers) {
+        if (!associated.has(id)) {
+          for (const pointer of pointers) Object.assign(pointer, details);
+          associated.add(id);
+        }
+        continue;
+      }
+    }
+    parts.push({ type: 'candidate', category: 'attachments', ...(id ? { id } : {}), ...details });
+  }
 }
 
 function generationId(value: Record<string, unknown>): string | undefined {
@@ -51,7 +88,7 @@ function generationId(value: Record<string, unknown>): string | undefined {
 function imageResult(
   message: Record<string, unknown>, metadata: Record<string, unknown> | undefined,
   content: Record<string, unknown> | undefined, previous?: Record<string, unknown>,
-): { parts: Asset[]; needsFinal: boolean; shadowTool?: string } {
+): { parts: FileCandidate[]; needsFinal: boolean; shadowTool?: string } {
   const channel = message.channel;
   if (message.recipient !== 'all' || (channel != null && channel !== 'commentary' && channel !== 'final') ||
       (message.status != null && message.status !== 'finished_successfully') ||
@@ -81,7 +118,7 @@ function imageResult(
   const parts = rawParts.flatMap(raw => {
     const part = object(raw);
     return part?.content_type === 'image_asset_pointer' && (shaped || (tagged && generationId(part)))
-      ? [nativeAsset(part.asset_pointer, 'generated')] : [];
+      ? [nativeCandidate(part.asset_pointer, 'generated')] : [];
   });
   return {
     parts, needsFinal: !tagged && pairedCall && message.status !== 'finished_successfully',
@@ -97,7 +134,7 @@ function provenance(value: unknown): string | undefined {
   return url.href;
 }
 
-function referenceAsset(source: unknown, caption: unknown, page: unknown, displayedPreview?: unknown, displayedContent?: unknown): Asset {
+function webCandidate(source: unknown, caption: unknown, page: unknown, displayedPreview?: unknown, displayedContent?: unknown): FileCandidate {
   const id = nativeId(source);
   const url = publicImageUrl(source)?.href;
   const preview = publicImageUrl(displayedPreview)?.href;
@@ -105,7 +142,7 @@ function referenceAsset(source: unknown, caption: unknown, page: unknown, displa
   const label = text(caption);
   const link = provenance(page) ?? provenance(source);
   return {
-    type: 'asset', category: 'referenced', ...(id ? { id } : {}),
+    type: 'candidate', category: 'web', ...(id ? { id } : {}),
     ...(url ? { url } : {}), ...(preview ? { preview } : {}),
     ...(rendition && rendition !== url ? { rendition } : {}),
     ...(label ? { caption: label } : {}), ...(link ? { provenance: link } : {}),
@@ -130,14 +167,14 @@ function referenceAnchor(reference: Record<string, unknown>, source: string): So
   return undefined;
 }
 
-function referencedImages(reference: Record<string, unknown>): Asset[] | undefined {
+function referencedImages(reference: Record<string, unknown>): FileCandidate[] | undefined {
   if (reference.type === 'image_inline') {
     const links = reference.asset_pointer_links;
     const pointer = Array.isArray(links) && links.length === 1 ? text(links[0]) : undefined;
     const parsed = pointer ? URL.parse(pointer) : null;
     const locator = parsed?.protocol === 'browse:' && parsed.searchParams.getAll('url').length === 1
       ? parsed.searchParams.get('url') : pointer;
-    return [referenceAsset(locator, text(reference.alt) ?? reference.clicked_from_title, reference.clicked_from_url)];
+    return [webCandidate(locator, text(reference.alt) ?? reference.clicked_from_title, reference.clicked_from_url)];
   }
   if (reference.type !== 'image_group' && reference.type !== 'image_v2') return;
   if (!Array.isArray(reference.images) || !reference.images.length) return [];
@@ -145,26 +182,26 @@ function referencedImages(reference: Record<string, unknown>): Asset[] | undefin
     const entry = object(item);
     const image = reference.type === 'image_group' ? object(entry?.image_result) : object(entry?.image_result) ?? entry;
     const original = text(image?.original_content_url) ?? text(image?.original_url);
-    return referenceAsset(original ?? image?.content_url, text(image?.alt) ?? image?.title,
+    return webCandidate(original ?? image?.content_url, text(image?.alt) ?? image?.title,
       text(image?.source_url) ?? text(image?.page_url) ?? image?.url, image?.thumbnail_url, image?.content_url);
   });
 }
 
-function widgetImages(dil: Record<string, unknown> | undefined): Map<string, Asset[] | null> {
+function widgetImages(dil: Record<string, unknown> | undefined): Map<string, FileCandidate[] | null> {
   const results = object(object(object(dil?.appData)?.opGenui)?.componentResults);
-  const byQuery = new Map<string, Asset[] | null>();
+  const byQuery = new Map<string, FileCandidate[] | null>();
   for (const raw of Object.values(results ?? {})) {
     const widget = object(raw);
     const state = object(widget?.state);
     if (widget?.componentName !== 'AsyncImage' || widget.status !== 'resolved' ||
         state?.is_loading !== false || !Array.isArray(state.images)) continue;
-    const images = new Map<string, Asset[]>();
+    const images = new Map<string, FileCandidate[]>();
     for (const item of state.images) {
       const image = object(item);
       const query = text(image?.image_search_query);
       if (!query) continue;
       const group = images.get(query) ?? [];
-      group.push(referenceAsset(text(image?.original_content_url) ?? image?.content_url,
+      group.push(webCandidate(text(image?.original_content_url) ?? image?.content_url,
         image?.title, image?.url, image?.thumbnail_url, image?.content_url));
       images.set(query, group);
     }
@@ -183,7 +220,7 @@ function visibleText(parts: SourcePart[], metadata?: Record<string, unknown>): S
   for (const input of inputs) {
     if (!input) continue;
     for (const { start, end, url, caption } of input.parsed.images) {
-      input.edits.push({ start, end, replacement: [referenceAsset(url, caption, undefined)] });
+      input.edits.push({ start, end, replacement: [webCandidate(url, caption, undefined)] });
     }
     for (const { start, end, sharedUrl } of input.parsed.imageDefinitions) {
       if (!sharedUrl) {
@@ -228,7 +265,7 @@ function visibleText(parts: SourcePart[], metadata?: Record<string, unknown>): S
     }
   }
 
-  const boundary: Asset[] = [];
+  const boundary: FileCandidate[] = [];
   const handled = new Set<string>();
   for (const raw of refs) {
     const reference = object(raw);
@@ -247,7 +284,7 @@ function visibleText(parts: SourcePart[], metadata?: Record<string, unknown>): S
     if (handled.has(referenceKey)) continue;
     handled.add(referenceKey);
     if (!candidate) {
-      if (assets) boundary.push(...assets.filter(asset => asset.id || asset.url || asset.rendition || asset.preview)
+      if (assets?.length) boundary.push(...assets
         .map(asset => ({ ...asset, boundary: true as const })));
       continue;
     }
@@ -256,7 +293,7 @@ function visibleText(parts: SourcePart[], metadata?: Record<string, unknown>): S
     if (input.edits.some(edit => span.start < edit.end && span.end > edit.start)) {
       const overlapping = input.edits.filter(edit => span.start < edit.end && span.end > edit.start);
       if (assets && !overlapping.some(edit => edit.start === span.start && edit.end === span.end &&
-          assets.length === 1 && edit.replacement.some(part => part.type === 'asset' &&
+          assets.length === 1 && edit.replacement.some(part => part.type === 'candidate' &&
             ((part.url !== undefined && part.url === assets[0]?.url) || (part.id !== undefined && part.id === assets[0]?.id))))) {
         boundary.push(...assets.map(asset => ({ ...asset, boundary: true as const })));
       }
@@ -264,12 +301,12 @@ function visibleText(parts: SourcePart[], metadata?: Record<string, unknown>): S
     }
     const placeholder = /^\uE200[^\r\n]+\uE201$/u.test(input.source.slice(span.start, span.end));
     if (!placeholder) {
-      if (assets) boundary.push(...assets.filter(asset => asset.id || asset.url || asset.rendition || asset.preview)
+      if (assets?.length) boundary.push(...assets
         .map(asset => ({ ...asset, boundary: true as const })));
       continue;
     }
     const replacement: SourcePart[] = [];
-    const displayed = assets && !assets.length ? [referenceAsset(undefined, undefined, undefined)] : assets;
+    const displayed = assets && !assets.length ? [webCandidate(undefined, undefined, undefined)] : assets;
     for (const asset of displayed ?? []) {
       if (replacement.length) replacement.push({ type: 'text', text: ' ' });
       replacement.push(asset);
@@ -296,7 +333,7 @@ function visibleText(parts: SourcePart[], metadata?: Record<string, unknown>): S
       const replacement: SourcePart[] = [];
       for (const query of queries) {
         const assets = typeof query === 'string' ? widgets.get(query) : undefined;
-        for (const asset of assets ?? [referenceAsset(undefined, undefined, undefined)]) {
+        for (const asset of assets ?? [webCandidate(undefined, undefined, undefined)]) {
           if (replacement.length) replacement.push({ type: 'text', text: ' ' });
           replacement.push(asset);
         }
@@ -355,8 +392,12 @@ function eligible(
   if (type && internalTypes.has(type)) return;
   if (!content || !type) throw new ExportError('schema');
   const parts: SourcePart[] = [];
-  if (type === 'image_asset_pointer') {
-    parts.push(nativeAsset(content.asset_pointer, role === 'user' ? 'uploaded' : 'generated'));
+  if (role === 'user' && (type === 'image_asset_pointer' || type === 'file_asset_pointer')) {
+    parts.push(attachmentPointer(content));
+  } else if (type === 'image_asset_pointer') {
+    parts.push(nativeCandidate(content.asset_pointer, 'generated'));
+  } else if (type === 'file_asset_pointer') {
+    return;
   } else if (type === 'text' || type === 'multimodal_text') {
     if (!Array.isArray(content.parts)) throw new ExportError('schema');
     const dil = role === 'assistant' ? object(metadata?.model_dil_v2) : undefined;
@@ -371,8 +412,12 @@ function eligible(
       const part = object(raw);
       const partType = text(part?.content_type);
       if (!part || !partType) throw new ExportError('schema');
-      if (partType === 'image_asset_pointer') {
-        parts.push(nativeAsset(part.asset_pointer, role === 'user' ? 'uploaded' : 'generated'));
+      if (role === 'user' && (partType === 'image_asset_pointer' || partType === 'file_asset_pointer')) {
+        parts.push(attachmentPointer(part));
+      } else if (partType === 'image_asset_pointer') {
+        parts.push(nativeCandidate(part.asset_pointer, 'generated'));
+      } else if (partType === 'file_asset_pointer') {
+        continue;
       } else if (partType === 'text') {
         if (typeof part.text !== 'string') throw new ExportError('schema');
         parts.push({ type: 'text', text: part.text });
@@ -391,23 +436,7 @@ function eligible(
     parts.push({ type: 'marker', reason: 'unsupported', description });
   }
 
-  if (role === 'user' && metadata?.attachments != null) {
-    if (!Array.isArray(metadata.attachments)) throw new ExportError('schema');
-    const present = new Set(parts.flatMap(part => part.type === 'asset' && part.id ? [part.id] : []));
-    for (const item of metadata.attachments) {
-      const attachment = object(item);
-      if (!attachment) throw new ExportError('schema');
-      if (typeof attachment.mime_type !== 'string' || !attachmentTypes.has(attachment.mime_type.toLowerCase())) continue;
-      const id = attachment.id;
-      if (fileId(id)) {
-        if (present.has(id)) continue;
-        present.add(id);
-        parts.push({ type: 'asset', category: 'uploaded', id, boundary: true });
-      } else if (!parts.some(part => part.type === 'asset' && !part.id)) {
-        parts.push({ type: 'asset', category: 'uploaded', boundary: true });
-      }
-    }
-  }
+  if (role === 'user' && metadata?.attachments != null) addAttachments(parts, metadata.attachments);
   const visible = role === 'assistant' ? visibleText(parts, metadata) : parts;
   return visible.some(part => part.type !== 'text' || part.text.trim()) ? { role, parts: visible } : undefined;
 }
@@ -439,8 +468,8 @@ export async function normalize(
         if (needsFinal.has(message)) return false;
         const shadowTool = shadows.get(message);
         if (projections.has(message)) message.parts = message.parts.filter(part => {
-          if (shadowTool && (part.type !== 'asset' || !part.id || !shadowFiles.get(shadowTool)?.has(part.id))) return false;
-          if (part.type !== 'asset' || !part.id) return true;
+          if (shadowTool && (part.type !== 'candidate' || !part.id || !shadowFiles.get(shadowTool)?.has(part.id))) return false;
+          if (part.type !== 'candidate' || !part.id) return true;
           if (visibleIds.has(part.id) || projectedIds.has(part.id)) return false;
           projectedIds.add(part.id);
           return true;
@@ -501,7 +530,7 @@ export async function normalize(
           (message.channel && message.channel !== 'final') || (message.recipient && message.recipient !== 'all');
         if (projection) projections.add(normalized);
         else for (const part of normalized.parts) {
-          if (part.type === 'asset' && part.category === 'generated' && part.id) visibleIds.add(part.id);
+          if (part.type === 'candidate' && part.category === 'generated' && part.id) visibleIds.add(part.id);
         }
         current.assistants.push(normalized);
       }

@@ -15,11 +15,11 @@ Requires desktop Chrome 148 or newer.
 
 Let any response finish before exporting. Choose **TXT**, **MD**, **JSON**, or **HTML** and select the entire conversation, the last 10, 20, or 50 exchanges, or a custom positive whole number. An exchange consists of a user message and any subsequent assistant replies before the next user message. An unanswered user message counts. Leading assistant messages appear in the entire-conversation export.
 
-Under **Include images**, select any combination of **Uploaded**, **Generated** (including edits), and **Referenced** (visible inline or gallery images). All three start unchecked. A previously saved on/off setting restores all three on/off, and the exporter remembers the new selection when you start an export.
+Under **Include files**, select any combination of **Attachments** (user uploads), **Generated** (ChatGPT-generated or edited images), and **Web** (displayed inline and gallery images). All three start unchecked. The extension remembers your choices when you start an export. If you have saved image preferences from an earlier build, Generated and Web retain their previous values and Attachments starts unchecked.
 
-Only selected image occurrences are retrieved. Unchecked occurrences get an omission marker, even when another selected occurrence points to a saved file. Captions and public source references remain in context. Selected images share one download queue and one set of deduplicated files. An inaccessible selected image gets an unavailable marker and a warning. If a referenced original is unavailable, the exporter can save a verified rendition or displayed preview with a warning. A selected image with a known message association but no exact inline position appears at the message boundary with a placement warning.
+File collection is limited to enabled categories and selected exchanges. Unchecked files get omission markers. Inaccessible selected files get named unavailability markers where a filename is known, and the download can finish with warnings. Captions and public image provenance stay in context. If an original Web image is unavailable, a verified full rendition or displayed preview can be saved with a warning.
 
-A document downloads directly when no images were saved. Otherwise Chrome downloads a ZIP with the document at the root and its images under `images/`. Extract the whole ZIP before opening the document so its relative references resolve. The filename uses the conversation title and the requested count for a limited range, such as `Example-last-20.md`. Chrome handles collisions and its configured save location.
+When at least one file is saved, the extension downloads a ZIP with one conversation document at the root. The ZIP contains only the applicable directories under `files/attachments/`, `files/generated/`, and `files/web/`. Extract the entire archive before opening the document so its relative references resolve. If no files are saved, the document downloads directly. A limited range appends the requested count to the title, for example `Example-last-20.md`. Chrome uses its configured save location and handles filename collisions.
 
 The popup can be closed and reopened while an export runs. Keep the source tab on the same saved chat until the download starts. **Cancel** stops an active export or asks Chrome to cancel an in-progress download. The outcome reflects Chrome's final download state.
 
@@ -28,31 +28,47 @@ The popup can be closed and reopened while an export runs. Keep the source tab o
 | Format | Output |
 | --- | --- |
 | TXT | Plain text with role labels, readable Markdown content, link destinations, code and math source |
-| Markdown | Original message Markdown with role headings and relative image references |
+| Markdown | Original message Markdown with role headings and relative file links and raster images |
 | JSON | UTF-8 structured transcript with ordered parts and a versioned schema |
-| HTML | Static transcript with sanitized formatting, local images, and original math notation |
+| HTML | Static transcript with sanitized formatting, local raster images, downloadable file links, and original math notation |
 
 ### JSON schema
 
-The top-level object has `schemaVersion: 1`, `title`, and `exchanges`. An exchange contains `user` and `assistants`. The `user` value is a message or `null` for a leading assistant prelude. The `assistants` array can be empty. Each message has a `role` of `user` or `assistant` and a `parts` array in source order.
+The top-level object has `schemaVersion: 2`, `title`, and `exchanges`. An exchange contains `user` and `assistants`. The `user` value is a message or `null` for a leading assistant prelude. The `assistants` array can be empty. Each message has a `role` of `user` or `assistant` and a `parts` array in source order.
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "title": "Example",
   "exchanges": [
     {
       "user": {
         "role": "user",
-        "parts": [{ "type": "text", "text": "What is in this picture?" }]
+        "parts": [
+          { "type": "text", "text": "What does this paper say?" },
+          {
+            "type": "file",
+            "category": "attachments",
+            "name": "Research Paper.pdf",
+            "path": "files/attachments/Research Paper.pdf",
+            "mediaType": "application/pdf",
+            "presentation": "link"
+          }
+        ]
       },
       "assistants": [
         {
           "role": "assistant",
           "parts": [
-            { "type": "text", "text": "Here is the image." },
-            { "type": "image", "path": "images/image-001.png" },
-            { "type": "marker", "reason": "unavailable" }
+            { "type": "text", "text": "Here is the illustration." },
+            {
+              "type": "file",
+              "category": "generated",
+              "name": "Image",
+              "path": "files/generated/image-001.png",
+              "mediaType": "image/png",
+              "presentation": "image"
+            }
           ]
         }
       ]
@@ -61,18 +77,18 @@ The top-level object has `schemaVersion: 1`, `title`, and `exchanges`. An exchan
 }
 ```
 
-A text part has `text`. An image part has a relative `path`. A marker has a `reason` of `omitted`, `unavailable`, or `unsupported` and may include a `description`.
+A text part has `text`. Schema 2 replaces the previous image part with a `file` part. It has a `category` of `attachments`, `generated`, or `web`, a display `name`, a literal relative `path`, and a `presentation` of `image` or `link`. `mediaType` is present when reliably known. Markdown and HTML links encode the same path for use as a URL. A marker has a `reason` of `omitted`, `unavailable`, or `unsupported` and may include a `description`.
 
 ## Privacy and limits
 
 - Processing runs locally in Chrome. First-party requests in the selected tab use your existing ChatGPT sign-in. The tab hands off the completed file as a Blob.
-- When **Referenced** is selected, eligible sources can be fetched over public HTTPS. Public requests omit cookies, account headers, authorization and the referrer, require a public address space, and reject redirects. Chrome's cross-origin restrictions still apply. Image delivery credentials stay in the tab, and image source references in the document omit signed query strings. [Chrome content-script networking](https://developer.chrome.com/docs/extensions/develop/concepts/network-requests)
+- When **Web** is selected, eligible sources can be fetched over public HTTPS. Public requests omit cookies, account headers, authorization and the referrer, require a public address space, and reject redirects. Chrome's cross-origin restrictions still apply. Image delivery credentials stay in the tab, and image source references in the document omit signed query strings. [Chrome content-script networking](https://developer.chrome.com/docs/extensions/develop/concepts/network-requests)
 - Chrome local storage holds the last valid export preferences. Chrome session storage holds the active job and its status or result until dismissal, another export, or browser exit. Only the downloaded file contains the transcript. The extension uses `activeTab`, `scripting`, `storage`, `downloads`, and `offscreen`.
 - The ChatGPT service endpoints are undocumented. Changes to responses or permissions can stop retrieval. The extension checks the source document and account, compares observable branch and update fields, and rechecks the latest records before handoff. Edits outside those observations can escape detection.
-- Generated-image discovery covers observed saved tool and assistant result representations, including image-only commentary results. Referenced-image discovery covers Markdown image syntax and recognized message-linked metadata, including resolved gallery widgets. Unavailable locators or blocked delivery produce image warnings.
-- Supported raster formats are PNG, JPEG, GIF, WebP, AVIF, and BMP. The saved bytes reflect the available stored image or referenced rendition.
-- Binary image requests time out after 120 seconds without headers or body bytes. Each image URL has a five-minute budget for its attempts and backoff. Confirmed access denials stop retries for that URL. If Fetch rejects a public request before response headers, the exporter moves on to the next verified source or marks the image unavailable.
-- The provisional caps are 64 MiB per image and 256 MiB each for the combined uncompressed document and images and the final file. Chrome can reach its available memory or messaging limits sooner. A smaller range or turning off images reduces output size, while complete history is still retrieved for range selection.
+- Attachments are limited to files associated with visible user messages. The candidate attempts original stored bytes through the existing conversation file-ID lookup and signed delivery route. The route is established for images. Ordinary attachment compatibility still needs authenticated browser verification. Historical, deleted, denied, and unrecognized delivery variants can be unavailable.
+- Inline raster support covers validated PNG, JPEG, GIF, WebP, AVIF, and BMP. Other authentic user attachments, including active types such as SVG or HTML, are saved as ordinary links. Generated and Web collection requires recognizable safe raster bytes.
+- Binary requests allow 120 seconds of inactivity and a five-minute total budget per delivery URL, including retries. Confirmed access denials stop retries. A public request rejected before headers advances to the next verified image rendition or is marked unavailable.
+- The provisional caps are 64 MiB per file, 256 MiB for the combined uncompressed document and files, and 256 MiB for the final output. Chrome can reach memory or messaging limits sooner. Selecting a smaller range or fewer file categories reduces output size. History is still retrieved in full before range selection.
 
 ## Build and test
 
@@ -88,7 +104,7 @@ npm run package
 
 `build` writes the unpacked extension to `dist/`. `package` runs the build and verifies the version, runtime files, references and ZIP contents before writing the versioned archive to `release/`. Both include `LICENSE` and `THIRD_PARTY_LICENSES.txt`.
 
-The Node tests cover structured retrieval and fallback, active branches, ranges, document fidelity and sanitization, all eight image selections, both kinds of ZIP, and popup and download coordination. See the [original console exporter](reference/chatgpt-backend-full-v2.2.txt) and the [V1 specification](Plan.txt).
+The Node tests cover structured retrieval and fallback, active branches, ranges, document fidelity and sanitization, all eight file selections, native binary validation, safe archive names, both kinds of ZIP, and popup and download coordination. See the [original console exporter](reference/chatgpt-backend-full-v2.2.txt) and the [implementation specification](Plan.txt).
 
 ## Build a candidate and publish
 
@@ -109,7 +125,7 @@ The one-time migration added the adopted license and copyright notices retrospec
 
 ## Browser verification
 
-The extension has been tested by the maintainer in desktop Chrome using real ChatGPT conversations. Future release candidates are subject to the manual verification process in [Plan.txt](Plan.txt).
+The maintainer tested the previous image exporter in desktop Chrome. For this candidate, first verify authenticated retrieval of real PDF, TXT, DOCX, XLSX, and ZIP attachments. Confirm the saved message metadata and authorized delivery response, then compare the downloaded files with the original available bytes by SHA-256. Run the remaining checks in [Plan.txt](Plan.txt) on the exact candidate before publishing.
 
 ## Platform references
 

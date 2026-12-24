@@ -50,12 +50,14 @@ test('normalization preserves chronology, leading output, separate responses, im
   assert.equal(prelude.user, null);
   assert.equal(prelude.assistants[0].parts[0].text, 'Welcome');
   assert.deepEqual(exchange.user.parts, [
-    { type: 'text', text: '    before\n' }, { type: 'asset', category: 'uploaded', id: assetId }, { type: 'text', text: 'after  ' },
+    { type: 'text', text: '    before\n' }, { type: 'candidate', category: 'attachments', id: assetId }, { type: 'text', text: 'after  ' },
   ]);
   assert.equal(exchange.assistants.length, 5);
-  assert.deepEqual(exchange.assistants[0], { role: 'assistant', parts: [{ type: 'asset', category: 'generated', id: secondAssetId }] });
+  assert.deepEqual(exchange.assistants[0], { role: 'assistant', parts: [{ type: 'candidate', category: 'generated', id: secondAssetId }] });
   assert.ok(exchange.assistants.slice(1).every(answer => answer.parts[0].text === 'same phrase'));
-  assert.deepEqual(imageOnly.user.parts, [{ type: 'asset', category: 'uploaded', id: secondAssetId }]);
+  assert.deepEqual(imageOnly.user.parts, [
+    { type: 'candidate', category: 'attachments', id: secondAssetId, name: 'duplicate.jpg', mediaType: 'image/jpeg' },
+  ]);
   assert.deepEqual(unanswered.assistants, []);
   assert.doesNotMatch(JSON.stringify(result), /private tool data|raw tool output|redacted-only|same-wrapper-id/);
 });
@@ -84,7 +86,8 @@ test('known visible non-text forms keep extractable text and an in-place marker'
     { type: 'marker', reason: 'unsupported', description: 'Audio content is not supported' },
     { type: 'marker', reason: 'unsupported', description: 'Video content is not supported' },
     { type: 'text', text: 'plain text' },
-    { type: 'asset', category: 'uploaded', id: secondAssetId, boundary: true },
+    { type: 'candidate', category: 'attachments', id: secondAssetId, mediaType: 'image/png' },
+    { type: 'candidate', category: 'attachments', mediaType: 'application/pdf' },
   ]);
 });
 
@@ -114,11 +117,12 @@ test('options, source URLs and filenames are validated at their boundaries', () 
   for (const invalid of ['', ' ', '-1', '+1', '00', '1e2', '2.2', '0x2', ' 1', '9007199254740992', '١', 8]) {
     assert.equal(optionsFrom({ ...defaults, range: { kind: 'custom', count: invalid } }), undefined);
   }
-  const images = { ...defaults.images, generated: true };
-  const options = optionsFrom({ range: { kind: 'custom', count: '001' }, format: 'html', images, extra: 'ignored' });
-  assert.deepEqual(options, { range: { kind: 'custom', count: '1' }, format: 'html', images });
-  assert.notEqual(options.images, images);
-  assert.equal(optionsFrom({ ...options, images: 'true' }), undefined);
+  const files = { ...defaults.files, generated: true };
+  const options = optionsFrom({ range: { kind: 'custom', count: '001' }, format: 'html', files, extra: 'ignored' });
+  assert.deepEqual(options, { range: { kind: 'custom', count: '1' }, format: 'html', files });
+  assert.notEqual(options.files, files);
+  assert.equal(optionsFrom({ ...options, files: 'true' }), undefined);
+  assert.equal(optionsFrom({ ...options, images: true }), undefined);
   assert.equal(optionsFrom({ ...options, format: 'pdf' }), undefined);
   assert.deepEqual(savedChat('https://chatgpt.com/g/valid-slug/c/conversation-id?example=discarded#reference'), {
     id: 'conversation-id', url: 'https://chatgpt.com/g/valid-slug/c/conversation-id',
@@ -140,16 +144,19 @@ test('options, source URLs and filenames are validated at their boundaries', () 
 
 test('only saved preferences migrate legacy image toggles or recover invalid selections', () => {
   const saved = { format: 'json', range: { kind: 'custom', count: '42' } };
-  const all = { uploaded: true, generated: true, referenced: true };
-  assert.deepEqual(defaults.images, { uploaded: false, generated: false, referenced: false });
-  assert.deepEqual(preferencesFrom({ ...saved, images: true }), { ...saved, images: all });
-  for (const invalid of [false, undefined, null, [], {}, 'true', { uploaded: true, generated: true },
-    { ...all, generated: 1 }, { ...all, referenced: 'false' }]) {
-    assert.equal(optionsFrom({ ...saved, images: invalid }), undefined);
-    assert.deepEqual(preferencesFrom({ ...saved, images: invalid }), { ...saved, images: defaults.images });
+  assert.deepEqual(defaults.files, { attachments: false, generated: false, web: false });
+  assert.deepEqual(preferencesFrom({ ...saved, images: true }),
+    { ...saved, files: { attachments: false, generated: true, web: true } });
+  assert.deepEqual(preferencesFrom({ ...saved, images: { uploaded: true, generated: true, referenced: false } }),
+    { ...saved, files: { attachments: false, generated: true, web: false } });
+  for (const invalid of [false, undefined, null, [], {}, 'true', { attachments: true, generated: true },
+    { ...defaults.files, generated: 1 }, { ...defaults.files, web: 'false' }]) {
+    assert.equal(optionsFrom({ ...saved, files: invalid }), undefined);
+    assert.deepEqual(preferencesFrom({ ...saved, files: invalid, images: true }), { ...saved, files: defaults.files });
   }
   assert.equal(optionsFrom({ ...saved, images: true }), undefined);
-  const partial = { ...saved, images: { ...all, referenced: false } };
+  assert.deepEqual(preferencesFrom({ ...saved, images: false }), { ...saved, files: defaults.files });
+  const partial = { ...saved, files: { ...defaults.files, attachments: true, web: true } };
   assert.deepEqual(preferencesFrom(partial), partial);
 });
 
@@ -180,6 +187,10 @@ const prose = [
   '[blocked](javascript:alert%281%29)',
 ].join('\n');
 
+const imageReference = { type: 'file', category: 'web', name: 'Image',
+  mediaType: 'image/png', presentation: 'image', path: 'files/web/image-001.png' };
+const imageArchive = [{ ...imageReference, blob: new Blob() }];
+
 const model = {
   title: 'Example <title> مرحبا',
   exchanges: [
@@ -187,7 +198,7 @@ const model = {
       user: {
         role: 'user', parts: [
           { type: 'text', text: prose },
-          { type: 'image', path: 'images/image-001.png' },
+          imageReference,
           { type: 'text', text: 'After image.' },
         ],
       },
@@ -204,10 +215,10 @@ test('all four formats preserve selected order, messages, images, code, math, li
   try {
     const outputs = {};
     for (const format of ['txt', 'md', 'json', 'html']) {
-      const blob = await formatDocument(model, format, signal(), dom.window);
+      const blob = await formatDocument(model, format, signal(), dom.window, imageArchive);
       outputs[format] = await blob.text();
-      const ordered = ['Heading', 'def tally()', 'images/image-001.png', 'After image.', 'echo one',
-        format === 'json' ? '"unavailable"' : '[Image unavailable]', 'Last response.'];
+      const ordered = ['Heading', 'def tally()', 'files/web/image-001.png', 'After image.', 'echo one',
+        format === 'json' ? '"unavailable"' : '[File unavailable]', 'Last response.'];
       let position = -1;
       for (const value of ordered) {
         const found = outputs[format].indexOf(value, position + 1);
@@ -217,8 +228,8 @@ test('all four formats preserve selected order, messages, images, code, math, li
       assert.match(outputs[format], /Ελληνικά and مرحبا/);
       assert.match(outputs[format], /https:\/\/example\.test\/a\?q=1/);
     }
-    assert.deepEqual(JSON.parse(outputs.json), { schemaVersion: 1, ...model });
-    assert.equal(outputs.json, await (await formatDocument(model, 'json', signal())).text());
+    assert.deepEqual(JSON.parse(outputs.json), { schemaVersion: 2, ...model });
+    assert.equal(outputs.json, await (await formatDocument(model, 'json', signal(), undefined, imageArchive)).text());
     assert.ok(outputs.md.includes(prose.replace('![pixel](https://outside.test/image.png)', '\\![pixel](https://outside.test/image.png)')));
     assert.match(outputs.md, /```sh\n  echo one\n```\n\n---\n\n## ChatGPT/);
     assert.equal([...outputs.md.matchAll(/^## ChatGPT$/gm)].length, 2);
@@ -236,7 +247,7 @@ test('all four formats preserve selected order, messages, images, code, math, li
       assert.equal(document.title, model.title);
       assert.deepEqual([...document.querySelectorAll('section>h2')].map(node => node.textContent),
         ['User', 'ChatGPT', 'ChatGPT']);
-      assert.equal(document.querySelector('img')?.getAttribute('src'), 'images/image-001.png');
+      assert.equal(document.querySelector('img')?.getAttribute('src'), 'files/web/image-001.png');
       assert.equal(document.querySelectorAll('img').length, 1);
       assert.ok(document.querySelector('table tbody td')?.textContent.includes('written cell'));
       assert.match(document.querySelector('pre')?.textContent, /    return "a_\*"  /);
@@ -314,11 +325,11 @@ test('completed generated results can cross the commentary guard without exposin
   ]);
   const assistants = conversation.exchanges[0].assistants;
   assert.deepEqual(assistants.map(message => message.parts), [
-    [{ type: 'asset', category: 'generated', id: secondAssetId }],
+    [{ type: 'candidate', category: 'generated', id: secondAssetId }],
     [
       { type: 'text', text: 'visible caption' },
-      { type: 'asset', category: 'generated', id: assetId },
-      { type: 'asset', category: 'generated', id: assetId },
+      { type: 'candidate', category: 'generated', id: assetId },
+      { type: 'candidate', category: 'generated', id: assetId },
     ],
   ]);
 });
@@ -358,7 +369,7 @@ test('recognized static presentation keeps labels and preserves literal and dyna
 });
 
 test('inline images retain list and table context, captions, and literal examples in all formats', async () => {
-  const { collectImages } = await import('../src/export/images.ts');
+  const { collectFiles } = await import('../src/export/files.ts');
   const { png } = await import('./fixtures.mjs');
   const host = 'https://images.example.com/';
   const marker = '\uE200image_inline\uE202turn0image0\uE201';
@@ -389,34 +400,41 @@ test('inline images retain list and table context, captions, and literal example
   }] } })];
   const normalized = await load(records);
   const requests = [];
-  const saved = await collectImages(normalized, { ...defaults.images, referenced: true }, () => assert.fail(), async url => {
-    requests.push(url);
-    return new Blob([png], { type: 'image/png' });
-  }, () => {}, signal(), () => {});
+  const saved = await collectFiles(normalized, { ...defaults.files, web: true }, {
+    nativeFile: () => assert.fail('No native file expected'),
+    async publicImage(url, size) {
+      requests.push(url);
+      size(png.length);
+      return new Blob([png], { type: 'image/png' });
+    },
+    check() {},
+  }, signal(), () => {});
   assert.deepEqual(requests, [host + 'leaf.png?sig=temporary', host + 'bird.png?sig=temporary', host + 'inline.png?sig=temporary']);
   const dom = new JSDOM();
   try {
     const result = {};
     for (const format of ['txt', 'md', 'json', 'html']) {
-      result[format] = await (await formatDocument(saved.conversation, format, signal(), dom.window)).text();
+      result[format] = await (await formatDocument(saved.conversation, format, signal(), dom.window, saved.files)).text();
       assert.doesNotMatch(result[format], /sig=temporary|turn0image0|asset_pointer_links/);
       assert.match(result[format], /Green/);
       assert.match(result[format], /Inline bird/);
     }
-    assert.match(result.txt, /- Before \[Image: images\/image-001.png\].* after/);
-    assert.match(result.txt, /\| A \| shown \[Image: images\/image-002.png\].*and more/);
-    assert.match(result.md, /\| A \| shown !\[Image\]\(images\/image-002.png\).*and more/);
+    assert.match(result.txt, /- Before \[Image: files\/web\/image-001.png\].* after/);
+    assert.match(result.txt, /\| A \| shown \[Image: files\/web\/image-002.png\].*and more/);
+    assert.match(result.md, /\| A \| shown !\[Image\]\(files\/web\/image-002.png\).*and more/);
     assert.match(result.md, /&lt;img src=/);
     assert.match(result.md, /`!\[code\]/);
     const parsed = JSON.parse(result.json);
     const parts = parsed.exchanges[0].assistants[0].parts;
-    assert.equal(parts[1].type, 'image');
+    assert.deepEqual(parts[1], {
+      type: 'file', category: 'web', name: 'Image', path: 'files/web/image-001.png', mediaType: 'image/png', presentation: 'image',
+    });
     assert.ok(parts.every(part => !('join' in part) && !('literal' in part)));
     const html = new JSDOM(result.html);
     try {
       const doc = html.window.document;
-      assert.equal(doc.querySelector('li img')?.getAttribute('src'), 'images/image-001.png');
-      assert.equal(doc.querySelector('td img')?.getAttribute('src'), 'images/image-002.png');
+      assert.equal(doc.querySelector('li img')?.getAttribute('src'), 'files/web/image-001.png');
+      assert.equal(doc.querySelector('td img')?.getAttribute('src'), 'files/web/image-002.png');
       assert.equal(doc.querySelectorAll('img').length, 3);
       assert.match(doc.querySelector('li').textContent, /Before .*Green.* after/);
       assert.match(doc.querySelector('pre').textContent, /fenced.png/);
@@ -446,8 +464,8 @@ test('saved image-only tool shapes without generation metadata use their active-
     record('unrelated', 'tool', shaped(assetId), { author: { role: 'tool', name: 'other' }, channel: 'final' }),
   ]);
   assert.deepEqual(chat.exchanges.map(exchange => exchange.assistants.map(message => message.parts)), [
-    [[{ type: 'asset', category: 'generated', id: assetId }]],
-    [[{ type: 'asset', category: 'generated', id: secondAssetId }],
+    [[{ type: 'candidate', category: 'generated', id: assetId }]],
+    [[{ type: 'candidate', category: 'generated', id: secondAssetId }],
       [{ type: 'text', text: 'The edited image is ready.' }]],
     [],
   ]);

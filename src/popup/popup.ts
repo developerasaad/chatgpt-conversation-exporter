@@ -1,13 +1,12 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import {
-  customCount, errorCode, errors, imageCategories, includesImages, object, optionsFrom, preferencesFrom, savedChat,
-  type ImageSelection, type Options,
+  customCount, errorCode, errors, fileCategories, includesFiles, object, optionsFrom, preferencesFrom, savedChat,
+  type FileSelection, type Options,
 } from '../shared/model.ts';
 import {
-  active, display, jobKey, preferencesKey, type DisplayJob, type Job,
+  active, display, jobKey, preferencesKey, storedJob, type DisplayJob, type RequestProgress,
 } from '../shared/protocol.ts';
-import type { RequestProgress } from '../conversation/acquisition.ts';
 
 function get<T extends HTMLElement>(id: string, type: { new(): T }): T {
   const node = document.getElementById(id);
@@ -18,10 +17,10 @@ function get<T extends HTMLElement>(id: string, type: { new(): T }): T {
 const form = get('configuration', HTMLFormElement);
 const range = get('range', HTMLSelectElement);
 const custom = get('custom', HTMLInputElement);
-const uploaded = get('uploaded', HTMLInputElement);
+const attachments = get('attachments', HTMLInputElement);
 const generated = get('generated', HTMLInputElement);
-const referenced = get('referenced', HTMLInputElement);
-const imageControls = { uploaded, generated, referenced };
+const web = get('web', HTMLInputElement);
+const fileControls = { attachments, generated, web };
 const loading = get('loading', HTMLParagraphElement);
 const action = get('action', HTMLButtonElement);
 const formError = get('form-error', HTMLParagraphElement);
@@ -48,14 +47,14 @@ function setText(element: HTMLElement, value: string) {
   element.hidden = !value;
 }
 
-function selectedImages(): ImageSelection {
-  return { uploaded: uploaded.checked, generated: generated.checked, referenced: referenced.checked };
+function selectedFiles(): FileSelection {
+  return { attachments: attachments.checked, generated: generated.checked, web: web.checked };
 }
 
 function collect(): Options | undefined {
   const format = new FormData(form).get('format');
   return optionsFrom({
-    format, images: selectedImages(), range: { kind: range.value, count: custom.value },
+    format, files: selectedFiles(), range: { kind: range.value, count: custom.value },
   });
 }
 
@@ -70,7 +69,7 @@ function formState(): void {
     : !validCustom ? 'Enter a positive whole number of exchanges.' : formFailure;
   setText(formError, message);
   action.disabled = !ready || pending || !supported || !validCustom;
-  setText(fileHint, includesImages(selectedImages()) ? 'Downloads a ZIP when images are saved.' :
+  setText(fileHint, includesFiles(selectedFiles()) ? 'Downloads a ZIP when files are saved.' :
     'Downloads a ' + String(new FormData(form).get('format')).toUpperCase() + ' file.');
 }
 
@@ -87,7 +86,7 @@ function restorePreferences(options: Options): void {
   }
   range.value = options.range.kind;
   custom.value = options.range.kind === 'custom' ? options.range.count : '';
-  for (const category of imageCategories) imageControls[category].checked = options.images[category];
+  for (const category of fileCategories) fileControls[category].checked = options.files[category];
 }
 
 async function send(kind: string, extras: object = {}): Promise<Record<string, unknown>> {
@@ -116,7 +115,7 @@ function requestText(request?: RequestProgress): string {
   if (!request || request.attempt === 1 && request.delay === undefined) return '';
   const label = {
     session: 'Session', latest: 'Latest page', older: 'Older page', check: 'Source check',
-    imageMetadata: 'Image lookup', image: 'Image download', publicImage: 'Public image download',
+    fileMetadata: 'File lookup', fileBytes: 'File download', publicImage: 'Public file download',
   }[request.kind];
   if (request.delay !== undefined) {
     let outcome = ' failed';
@@ -146,7 +145,7 @@ function show(next?: DisplayJob): void {
   panel.dataset.tone = state.stage;
   const running = active(state);
   progress.hidden = !running;
-  if (state.stage !== 'images' && progress.hasAttribute('value')) progress.removeAttribute('value');
+  if (state.stage !== 'files' && progress.hasAttribute('value')) progress.removeAttribute('value');
   action.disabled = pending || state.stage === 'downloading' && state.cancelling === true;
   action.classList.toggle('secondary', running);
   setText(action, running ? 'Cancel' : state.stage === 'failed' || state.stage === 'cancelled' ? 'Try again' : 'Done');
@@ -164,9 +163,9 @@ function show(next?: DisplayJob): void {
       retry = requestText(state.request);
       break;
     case 'processing': label = 'Processing conversation'; break;
-    case 'images':
-      label = 'Collecting images';
-      description = number.format(state.done) + ' of ' + countText(state.total, 'image') + ' processed';
+    case 'files':
+      label = 'Collecting files';
+      description = number.format(state.done) + ' of ' + countText(state.total, 'file') + ' processed';
       retry = requestText(state.request);
       if (progress.max !== state.total) progress.max = state.total;
       if (progress.value !== state.done || !progress.hasAttribute('value')) progress.value = state.done;
@@ -194,13 +193,15 @@ function show(next?: DisplayJob): void {
   if (!summary.hidden && file) {
     setText(name, file.name);
     setText(counts, [sizeText(file.size), countText(file.exchanges, 'exchange'),
-      countText(file.messages, 'message'), ...(file.images ? [countText(file.images, 'image')] : [])].join(' · '));
-    const { missing, unsupported, placement, preview } = file.warnings;
+      countText(file.messages, 'message'), countText(file.files, 'file')].join(' · '));
+    const { missing, oversized, unsupported, placement, preview, rendition } = file.warnings;
     const notes = [
-      missing ? countText(missing, 'image') + ' unavailable.' : '',
+      missing > oversized ? countText(missing - oversized, 'file') + ' unavailable.' : '',
+      oversized ? countText(oversized, 'file') + ' exceeded the 64 MiB limit.' : '',
       unsupported ? countText(unsupported, 'content part') + ' marked as unsupported.' : '',
-      preview ? countText(preview, 'image') + ' saved as a displayed preview or available rendition.' : '',
-      placement ? countText(placement, 'image reference') + ' shown at its message boundary.' : '',
+      rendition ? countText(rendition, 'image') + ' saved from an available full rendition.' : '',
+      preview ? countText(preview, 'image') + ' saved from a displayed preview.' : '',
+      placement ? countText(placement, 'file reference') + ' shown at the message boundary because the exact position was unknown.' : '',
     ].filter(Boolean);
     if (Array.from(warningsList.children, item => item.textContent).join('\n') !== notes.join('\n')) {
       warningsList.replaceChildren(...notes.map(note => {
@@ -243,7 +244,7 @@ action.addEventListener('click', () => {
 
 let storageRevision = 0;
 async function readJob(revision: number): Promise<void> {
-  const stored = (await chrome.storage.session.get<{ exportJob?: Job }>(jobKey)).exportJob;
+  const stored = storedJob((await chrome.storage.session.get(jobKey))[jobKey]);
   if (revision === storageRevision) show(stored ? display(stored) : undefined);
 }
 
@@ -273,7 +274,7 @@ async function initialize(): Promise<void> {
   if (errorCode(response.error)) formFailure = errors[response.error];
   for (;;) {
     const revision = storageRevision;
-    const stored = (await chrome.storage.session.get<{ exportJob?: Job }>(jobKey)).exportJob;
+    const stored = storedJob((await chrome.storage.session.get(jobKey))[jobKey]);
     if (revision !== storageRevision) continue;
     ready = true;
     loading.hidden = true;

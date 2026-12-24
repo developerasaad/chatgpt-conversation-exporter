@@ -20,8 +20,8 @@ const sourceSender = {
 const id = 'f3e809ce-7e21-46bf-bd05-f3f395bcfc6b';
 const content = 'conversation bytes';
 const file = {
-  size: content.length, name: 'Test conversation.txt', exchanges: 1, messages: 2, images: 0,
-  warnings: { unsupported: 0, missing: 0, placement: 0 },
+  size: content.length, name: 'Test conversation.txt', exchanges: 1, messages: 2, files: 0,
+  warnings: { unsupported: 0, missing: 0, oversized: 0, placement: 0, rendition: 0, preview: 0 },
 };
 const freshBlob = () => new Blob([content], { type: 'text/plain' });
 
@@ -121,7 +121,7 @@ function setup() {
 test('one job across tabs, source and option validation, and preferences on valid start only', async () => {
   const { memory, create } = setup();
   const api = create();
-  assert.deepEqual(await api.start({ options: { ...defaults, images: 'false' } }), { ok: false, error: 'options' });
+  assert.deepEqual(await api.start({ options: { ...defaults, files: 'false' } }), { ok: false, error: 'options' });
   assert.equal(memory.preferences, undefined);
   memory.tab = { url: 'https://example.test', active: true };
   assert.deepEqual(await api.start(), { ok: false, error: 'unsupported' });
@@ -135,7 +135,7 @@ test('one job across tabs, source and option validation, and preferences on vali
   assert.equal((await api.status()).job.state.stage, 'validating');
 });
 
-test('valid image preferences and the source start message use the same selection snapshot', async () => {
+test('valid file preferences and the source start message use the same selection snapshot', async () => {
   const { memory, platform, create } = setup();
   const entered = deferred();
   const release = deferred();
@@ -150,14 +150,14 @@ test('valid image preferences and the source start message use the same selectio
     if (message.kind === 'start') assert.deepEqual(message.options, memory.preferences);
     return originalTell(binding, message);
   };
-  const images = { ...defaults.images, generated: true };
-  const started = create().start({ options: { ...defaults, images } });
+  const files = { ...defaults.files, generated: true };
+  const started = create().start({ options: { ...defaults, files } });
   await entered.promise;
-  images.generated = false;
-  images.uploaded = true;
+  files.generated = false;
+  files.attachments = true;
   release.resolve();
   assert.deepEqual(await started, { ok: true });
-  assert.deepEqual(memory.preferences, { ...defaults, images: { ...defaults.images, generated: true } });
+  assert.deepEqual(memory.preferences, { ...defaults, files: { ...defaults.files, generated: true } });
   assert.equal(memory.job.state.stage, 'validating');
 });
 
@@ -180,6 +180,44 @@ test('worker ignores foreign senders and stale IDs, and validates stage transiti
   assert.deepEqual(await api.update('retrieving', { pages: 0, records: 1 }), { ok: false, error: 'options' });
   assert.equal(memory.job.state.records, 2);
   assert.doesNotMatch(JSON.stringify(memory.job), /token|ignored/);
+});
+
+test('file progress must settle before formatting and the result must agree with its file counts', async () => {
+  const { memory, create } = setup();
+  const api = create();
+  await api.start();
+  await api.update('retrieving', { pages: 1, records: 2 });
+  await api.update('processing');
+  const invalid = { ok: false, error: 'options' };
+  assert.deepEqual(await api.update('images', { done: 0, total: 2 }), invalid);
+  assert.deepEqual(await api.update('files', { done: 0, total: 2, request: { kind: 'image', attempt: 1 } }), invalid);
+  assert.deepEqual(await api.update('files', { done: 3, total: 2 }), invalid);
+  assert.deepEqual(await api.update('files', { done: 0, total: 2 }), { ok: true });
+  assert.deepEqual(await api.update('formatting'), invalid);
+  assert.deepEqual(await api.update('files', { done: 1, total: 2,
+    request: { kind: 'fileBytes', attempt: 2 },
+  }), { ok: true });
+  assert.deepEqual(await api.update('files', { done: 2, total: 3 }), invalid);
+  assert.deepEqual(await api.update('files', { done: 2, total: 2 }), { ok: true });
+  assert.deepEqual(await api.update('formatting', { packaging: true }), { ok: true });
+  for (const info of [
+    { ...file, files: 1 }, { ...file, files: -1 }, { ...file, name: 'Example.zip' },
+    { ...file, warnings: { ...file.warnings, oversized: 1 } },
+  ]) {
+    assert.deepEqual(await api.send(sourceSender, 'prepare', { id, file: info }), { ok: false, error: 'file' });
+  }
+  const zip = { ...file, name: 'Example.zip', files: 1, warnings: { ...file.warnings, missing: 1 } };
+  await api.prepare(zip);
+  assert.deepEqual(memory.job.file, zip);
+});
+
+test('a worker wake interrupts stale jobs with the older image protocol', async () => {
+  const { memory, create, platform } = setup();
+  memory.job = { id, source, state: { stage: 'images', done: 2, total: 5 } };
+  platform.tellSource = () => assert.fail('An obsolete source job should never be resumed');
+  assert.deepEqual((await create().status()).job.state, { stage: 'failed', error: 'interrupted' });
+  assert.deepEqual(memory.job.state, { stage: 'failed', error: 'interrupted' });
+  assert.equal(memory.downloaded.length, 0);
 });
 
 test('offscreen host accepts the Blob only from the armed document and job, then releases it', () => {
@@ -425,11 +463,11 @@ test('popup restores a running job before showing configuration and keeps the sa
     const initial = deferred();
     const requests = [];
     let onChange;
-    let stored = { id, source, state: { stage: 'images', done: 2, total: 5 } };
+    let stored = { schema: 2, id, source, state: { stage: 'files', done: 2, total: 5 } };
     dom.window.chrome = {
       storage: {
         local: { get: async () => ({ exportPreferences: {
-          ...defaults, range: { kind: 'custom', count: '7' }, images: true,
+          format: 'txt', range: { kind: 'custom', count: '7' }, images: true,
         } }) },
         session: {
           onChanged: { addListener(callback) { onChange = callback; } },
@@ -460,15 +498,15 @@ test('popup restores a running job before showing configuration and keeps the sa
     assert.equal(element('progress').value, 2);
     action.focus();
 
-    stored = { ...stored, state: { stage: 'images', done: 3, total: 5 } };
+    stored = { ...stored, state: { stage: 'files', done: 3, total: 5 } };
     onChange({ exportJob: {} });
     await wait();
     assert.equal(element('progress').value, 3);
     assert.equal(dom.window.document.activeElement, action);
     for (const [request, expected] of [
-      [{ kind: 'imageMetadata', attempt: 1, delay: 2000, reason: 'timeout' }, /Image lookup timed out/],
-      [{ kind: 'image', attempt: 1, delay: 2000, reason: 'inactivity' }, /stalled while waiting for data/],
-      [{ kind: 'image', attempt: 1, delay: 7000, status: 429 }, /HTTP 429.*7 s/],
+      [{ kind: 'fileMetadata', attempt: 1, delay: 2000, reason: 'timeout' }, /File lookup timed out/],
+      [{ kind: 'fileBytes', attempt: 1, delay: 2000, reason: 'inactivity' }, /stalled while waiting for data/],
+      [{ kind: 'fileBytes', attempt: 1, delay: 7000, status: 429 }, /HTTP 429.*7 s/],
       [{ kind: 'publicImage', attempt: 1, delay: 2000, reason: 'network' }, /failed with a network error/],
     ]) {
       const reply = await showRetry(request);
@@ -478,7 +516,7 @@ test('popup restores a running job before showing configuration and keeps the sa
     async function showRetry(request) {
       // Exercise the same validation used by the coordinator before popup rendering.
       const { progressFrom } = await import('../src/shared/protocol.ts');
-      const state = progressFrom({ stage: 'images', done: 3, total: 5, request });
+      const state = progressFrom({ stage: 'files', done: 3, total: 5, request });
       assert.deepEqual(state.request, request);
       stored = { ...stored, state };
       onChange({ exportJob: {} });
@@ -499,22 +537,22 @@ test('popup restores a running job before showing configuration and keeps the sa
     assert.equal(element('custom').value, '7');
     assert.equal(element('custom').hidden, false);
     assert.equal(action.textContent, 'Export conversation');
-    assert.equal(element('uploaded').checked, true);
+    assert.equal(element('attachments').checked, false);
     assert.equal(element('generated').checked, true);
-    assert.equal(element('referenced').checked, true);
+    assert.equal(element('web').checked, true);
     assert.match(element('file-hint').textContent, /ZIP/);
-    element('referenced').click();
-    element('uploaded').click();
+    element('web').click();
     element('generated').click();
     assert.match(element('file-hint').textContent, /TXT/);
-    element('referenced').click();
+    element('attachments').click();
+    element('web').click();
     assert.match(element('file-hint').textContent, /ZIP/);
     action.click();
     await wait();
     assert.deepEqual(JSON.parse(JSON.stringify(requests.at(-1))), {
       target: 'worker', kind: 'start', tabId: 5,
       options: { format: 'txt', range: { kind: 'custom', count: '7' },
-        images: { uploaded: false, generated: false, referenced: true } },
+        files: { attachments: true, generated: false, web: true } },
     });
   } finally {
     dom.window.close();

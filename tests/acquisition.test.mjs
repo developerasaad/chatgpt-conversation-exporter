@@ -274,7 +274,7 @@ function binarySource(fields) {
   const source = createAcquisition({
     chat, signal: signal(), checkSource() {}, readAccount: () => null,
     progress() {}, requestProgress: update => updates.push(update),
-    imageTimeouts: { inactivity: 10, total: 60 }, timeout: 5,
+    fileTimeouts: { inactivity: 10, total: 60 }, timeout: 5,
     wait: async () => {}, ...fields,
   });
   return { source, updates };
@@ -299,7 +299,7 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
       return stream.response;
     },
   });
-  const result = source.image(assetId);
+  const result = source.nativeFile({ id: assetId, category: 'generated' }, () => {});
   const body = await opened.promise;
   await drainIO();
   for (const bytes of [png.subarray(0, 20), png.subarray(20, 40), png.subarray(40)]) {
@@ -310,7 +310,7 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
   body.close();
   assert.deepEqual(new Uint8Array(await (await result).arrayBuffer()), png);
   assert.equal(lookups, 1);
-  assert.deepEqual(updates, [{ kind: 'imageMetadata', attempt: 1 }, { kind: 'image', attempt: 1 }]);
+  assert.deepEqual(updates, [{ kind: 'fileMetadata', attempt: 1 }, { kind: 'fileBytes', attempt: 1 }]);
   t.mock.timers.tick(60);
 
   let pendingLookups = 0;
@@ -320,7 +320,7 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
       return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     },
   });
-  const outcome = assert.rejects(lookup.source.image(assetId), kind('timeout'));
+  const outcome = assert.rejects(lookup.source.nativeFile({ id: assetId, category: 'generated' }, () => {}), kind('timeout'));
   for (let attempt = 0; attempt < 3; attempt++) {
     t.mock.timers.tick(5);
     await drainIO();
@@ -342,7 +342,7 @@ test('a stalled image retries from the beginning and ignores empty chunks as pro
       return stream.response;
     },
   });
-  const image = source.publicImage(imageUrl);
+  const image = source.publicImage(imageUrl, () => {});
   const body = await opened.promise;
   body.enqueue(png.subarray(0, 12));
   await drainIO();
@@ -363,7 +363,7 @@ test('the image deadline bounds both progressing transfers and retry backoff', a
     const opened = deferred();
     let attempts = 0;
     const { source, updates } = binarySource({
-      imageTimeouts: { inactivity: 10, total: 20 },
+      fileTimeouts: { inactivity: 10, total: 20 },
       fetch: async (_url, { signal }) => {
         attempts++;
         const stream = imageStream(signal);
@@ -371,7 +371,7 @@ test('the image deadline bounds both progressing transfers and retry backoff', a
         return stream.response;
       },
     });
-    const outcome = assert.rejects(source.publicImage(imageUrl), kind('imageDeadline'));
+    const outcome = assert.rejects(source.publicImage(imageUrl, () => {}), kind('fileDeadline'));
     const body = await opened.promise;
     await drainIO();
     for (const bytes of [png.subarray(0, 12), png.subarray(12, 18)]) {
@@ -396,7 +396,7 @@ test('the image deadline bounds both progressing transfers and retry backoff', a
         return waiting;
       },
     });
-    const outcome = assert.rejects(source.publicImage(imageUrl), kind('imageDeadline'));
+    const outcome = assert.rejects(source.publicImage(imageUrl, () => {}), kind('fileDeadline'));
     await entered.promise;
     t.mock.timers.tick(60);
     await outcome;
@@ -411,7 +411,7 @@ test('public access denials and ambiguous failures before headers skip retry', a
   for (const code of [401, 403, 404]) {
     let attempts = 0;
     const { source, updates } = binarySource({ fetch: async () => { attempts++; return status(code); } });
-    await assert.rejects(source.publicImage(imageUrl), { status: code });
+    await assert.rejects(source.publicImage(imageUrl, () => {}), { status: code });
     assert.equal(attempts, 1);
     assert.deepEqual(updates, [{ kind: 'publicImage', attempt: 1 }]);
   }
@@ -419,7 +419,7 @@ test('public access denials and ambiguous failures before headers skip retry', a
   const { source, updates } = binarySource({
     fetch: async () => { attempts++; throw new TypeError('Browser fetch failed'); },
   });
-  await assert.rejects(source.publicImage(imageUrl), kind('network'));
+  await assert.rejects(source.publicImage(imageUrl, () => {}), kind('network'));
   assert.equal(attempts, 1);
   assert.deepEqual(updates, [{ kind: 'publicImage', attempt: 1 }]);
 });
@@ -433,7 +433,7 @@ test('a public image stream that fails after headers can still retry', async () 
       return new Response(body, { headers: { 'Content-Type': 'image/png' } });
     },
   });
-  assert.deepEqual(new Uint8Array(await (await source.publicImage(imageUrl)).arrayBuffer()), png);
+  assert.deepEqual(new Uint8Array(await (await source.publicImage(imageUrl, () => {})).arrayBuffer()), png);
   assert.equal(attempts, 2);
   assert.deepEqual(updates.filter(update => update.delay), [
     { kind: 'publicImage', attempt: 1, delay: 2000, reason: 'network' },

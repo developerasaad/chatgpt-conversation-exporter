@@ -38,8 +38,10 @@ export type JobState =
   | { stage: 'failed'; error: ErrorCode }
   | { stage: 'cancelled' };
 
+export const jobSchema = 3;
+
 export interface Job {
-  schema: 2;
+  schema: typeof jobSchema;
   id: string;
   source: Source;
   state: JobState;
@@ -158,9 +160,9 @@ export function storedJob(value: unknown): Job | undefined {
   const source = boundSource(binding) ?? { tabId: binding.tabId, url: chat.url };
   const file = fileFrom(data.file);
   const raw = object(data.state);
-  if (data.schema !== 2 && ['completed', 'warnings', 'failed', 'cancelled'].some(stage => stage === raw?.stage)) return;
+  if (data.schema !== jobSchema && ['completed', 'warnings', 'failed', 'cancelled'].some(stage => stage === raw?.stage)) return;
   let state: JobState | undefined;
-  if (data.schema === 2 && (data.file === undefined || file)) {
+  if (data.schema === jobSchema && (data.file === undefined || file)) {
     switch (raw?.stage) {
       case 'validating':
       case 'cancelled': state = { stage: raw.stage }; break;
@@ -185,7 +187,7 @@ export function storedJob(value: unknown): Job | undefined {
     }
   }
   return {
-    schema: 2, id: data.id, source, state: state ?? { stage: 'failed', error: 'interrupted' },
+    schema: jobSchema, id: data.id, source, state: state ?? { stage: 'failed', error: 'interrupted' },
     ...(state && file ? { file } : {}),
   };
 }

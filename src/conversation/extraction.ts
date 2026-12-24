@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import { markdownSource, type SourceSpan } from '../export/formats.ts';
-import { checkMessageStatus, fileId, mediaType, messageRecord, publicImageUrl } from './acquisition.ts';
+import { checkMessageStatus, fileId, mediaType, messageRecord, publicImageUrl, sandboxPath } from './acquisition.ts';
 import {
   ExportError, messages, object, rangeCount, text, whole, yieldToBrowser,
   type FileCandidate, type Conversation, type Exchange, type Message, type Range, type SourcePart,
@@ -36,9 +36,16 @@ function nativeId(value: unknown): string | undefined {
   return fileId(id) ? id : undefined;
 }
 
-function nativeCandidate(value: unknown, category: FileCandidate['category']): FileCandidate {
+function nativeCandidate(value: unknown, category: 'attachments' | 'created', kind: FileCandidate['kind']): FileCandidate {
   const id = nativeId(value);
-  return { type: 'candidate', category, ...(id ? { id } : {}) };
+  return {
+    type: 'candidate', category, kind,
+    ...(id ? { locator: { kind: 'native', id } } : {}),
+  };
+}
+
+function nativeCandidateId(part: FileCandidate): string | undefined {
+  return part.locator?.kind === 'native' ? part.locator.id : undefined;
 }
 
 function attachmentDetails(value: Record<string, unknown>, size: unknown): Pick<FileCandidate, 'name' | 'mediaType' | 'size'> {
@@ -48,17 +55,27 @@ function attachmentDetails(value: Record<string, unknown>, size: unknown): Pick<
 }
 
 function attachmentPointer(value: Record<string, unknown>): FileCandidate {
-  return { ...nativeCandidate(value.asset_pointer, 'attachments'), ...attachmentDetails(value, value.size_bytes) };
+  return { ...nativeCandidate(value.asset_pointer, 'attachments', 'download'), ...attachmentDetails(value, value.size_bytes) };
+}
+
+function createdPointer(value: Record<string, unknown>, attachments: unknown): FileCandidate | undefined {
+  // A visible file pointer identifies an occurrence. A native ID alone does
+  // not establish that it is a created output or the intended revision.
+  const id = nativeId(value.asset_pointer);
+  if (id && Array.isArray(attachments) && attachments.some(attachment => object(attachment)?.id === id)) return;
+  return { type: 'candidate', category: 'created', kind: 'download', ...attachmentDetails(value, value.size_bytes) };
 }
 
 function addAttachments(parts: SourcePart[], value: unknown): void {
   if (!Array.isArray(value)) throw new ExportError('schema');
   const inline = new Map<string, FileCandidate[]>();
   for (const part of parts) {
-    if (part.type !== 'candidate' || part.category !== 'attachments' || !part.id) continue;
-    const occurrences = inline.get(part.id);
+    if (part.type !== 'candidate' || part.category !== 'attachments') continue;
+    const id = nativeCandidateId(part);
+    if (!id) continue;
+    const occurrences = inline.get(id);
     if (occurrences) occurrences.push(part);
-    else inline.set(part.id, [part]);
+    else inline.set(id, [part]);
   }
   const associated = new Set<string>();
   for (const raw of value) {
@@ -76,7 +93,10 @@ function addAttachments(parts: SourcePart[], value: unknown): void {
         continue;
       }
     }
-    parts.push({ type: 'candidate', category: 'attachments', ...(id ? { id } : {}), ...details });
+    parts.push({
+      type: 'candidate', category: 'attachments', kind: 'download',
+      ...(id ? { locator: { kind: 'native', id } } : {}), ...details,
+    });
   }
 }
 
@@ -118,7 +138,7 @@ function imageResult(
   const parts = rawParts.flatMap(raw => {
     const part = object(raw);
     return part?.content_type === 'image_asset_pointer' && (shaped || (tagged && generationId(part)))
-      ? [nativeCandidate(part.asset_pointer, 'generated')] : [];
+      ? [nativeCandidate(part.asset_pointer, 'created', 'image')] : [];
   });
   return {
     parts, needsFinal: !tagged && pairedCall && message.status !== 'finished_successfully',
@@ -142,8 +162,9 @@ function webCandidate(source: unknown, caption: unknown, page: unknown, displaye
   const label = text(caption);
   const link = provenance(page) ?? provenance(source);
   return {
-    type: 'candidate', category: 'web', ...(id ? { id } : {}),
-    ...(url ? { url } : {}), ...(preview ? { preview } : {}),
+    type: 'candidate', category: 'web', kind: 'image',
+    ...(id ? { locator: { kind: 'native', id } } : url ? { locator: { kind: 'web', url } } : {}),
+    ...(preview ? { preview } : {}),
     ...(rendition && rendition !== url ? { rendition } : {}),
     ...(label ? { caption: label } : {}), ...(link ? { provenance: link } : {}),
   };
@@ -210,15 +231,26 @@ function widgetImages(dil: Record<string, unknown> | undefined): Map<string, Fil
   return byQuery;
 }
 
-function visibleText(parts: SourcePart[], metadata?: Record<string, unknown>): SourcePart[] {
+function visibleText(parts: SourcePart[], metadata: Record<string, unknown> | undefined, messageId: string | undefined): SourcePart[] {
   const dil = object(metadata?.model_dil_v2);
   const widgets = widgetImages(dil);
   const refs = Array.isArray(metadata?.content_references) ? metadata.content_references : [];
-  if (!refs.length && !widgets.size && !parts.some(part => part.type === 'text' && /!\[|\{@body/.test(part.text))) return parts;
+  if (!refs.length && !widgets.size &&
+      !parts.some(part => part.type === 'text' && /!\[|\{@body|sandbox:/i.test(part.text))) return parts;
   const inputs = parts.map(part => part.type === 'text'
     ? { source: part.text, parsed: markdownSource(part.text), edits: [] as TextEdit[] } : undefined);
   for (const input of inputs) {
     if (!input) continue;
+    for (const { start, end, url, label, caption } of input.parsed.sandboxLinks) {
+      const path = sandboxPath(url);
+      const name = path?.split('/').at(-1);
+      input.edits.push({ start, end, replacement: [{
+        type: 'candidate', category: 'created', kind: 'download',
+        ...(path && messageId ? { locator: { kind: 'sandbox', messageId, path } } : {}),
+        ...(name ? { name } : {}), ...(label ? { label } : {}), ...(caption ? { caption } : {}),
+      }] });
+    }
+    for (const span of input.parsed.sandboxDefinitions) input.edits.push({ ...span, replacement: [] });
     for (const { start, end, url, caption } of input.parsed.images) {
       input.edits.push({ start, end, replacement: [webCandidate(url, caption, undefined)] });
     }
@@ -290,11 +322,14 @@ function visibleText(parts: SourcePart[], metadata?: Record<string, unknown>): S
     }
     const { input, span } = candidate;
     if (input.parsed.code.some(code => span.start < code.end && span.end > code.start)) continue;
-    if (input.edits.some(edit => span.start < edit.end && span.end > edit.start)) {
-      const overlapping = input.edits.filter(edit => span.start < edit.end && span.end > edit.start);
-      if (assets && !overlapping.some(edit => edit.start === span.start && edit.end === span.end &&
-          assets.length === 1 && edit.replacement.some(part => part.type === 'candidate' &&
-            ((part.url !== undefined && part.url === assets[0]?.url) || (part.id !== undefined && part.id === assets[0]?.id))))) {
+    const overlapping = input.edits.filter(edit => span.start < edit.end && span.end > edit.start);
+    if (overlapping.length) {
+      const locator = assets?.length === 1 ? assets[0]?.locator : undefined;
+      const duplicate = locator && overlapping.some(edit => edit.start === span.start && edit.end === span.end &&
+        edit.replacement.some(part => part.type === 'candidate' &&
+          (locator.kind === 'web' && part.locator?.kind === 'web' && locator.url === part.locator.url ||
+            locator.kind === 'native' && part.locator?.kind === 'native' && locator.id === part.locator.id)));
+      if (assets && !duplicate) {
         boundary.push(...assets.map(asset => ({ ...asset, boundary: true as const })));
       }
       continue;
@@ -395,9 +430,10 @@ function eligible(
   if (role === 'user' && (type === 'image_asset_pointer' || type === 'file_asset_pointer')) {
     parts.push(attachmentPointer(content));
   } else if (type === 'image_asset_pointer') {
-    parts.push(nativeCandidate(content.asset_pointer, 'generated'));
+    parts.push(nativeCandidate(content.asset_pointer, 'created', 'image'));
   } else if (type === 'file_asset_pointer') {
-    return;
+    const file = createdPointer(content, metadata?.attachments);
+    if (file) parts.push(file);
   } else if (type === 'text' || type === 'multimodal_text') {
     if (!Array.isArray(content.parts)) throw new ExportError('schema');
     const dil = role === 'assistant' ? object(metadata?.model_dil_v2) : undefined;
@@ -415,9 +451,10 @@ function eligible(
       if (role === 'user' && (partType === 'image_asset_pointer' || partType === 'file_asset_pointer')) {
         parts.push(attachmentPointer(part));
       } else if (partType === 'image_asset_pointer') {
-        parts.push(nativeCandidate(part.asset_pointer, 'generated'));
+        parts.push(nativeCandidate(part.asset_pointer, 'created', 'image'));
       } else if (partType === 'file_asset_pointer') {
-        continue;
+        const file = createdPointer(part, metadata?.attachments);
+        if (file) parts.push(file);
       } else if (partType === 'text') {
         if (typeof part.text !== 'string') throw new ExportError('schema');
         parts.push({ type: 'text', text: part.text });
@@ -437,7 +474,7 @@ function eligible(
   }
 
   if (role === 'user' && metadata?.attachments != null) addAttachments(parts, metadata.attachments);
-  const visible = role === 'assistant' ? visibleText(parts, metadata) : parts;
+  const visible = role === 'assistant' ? visibleText(parts, metadata, text(message.id)) : parts;
   return visible.some(part => part.type !== 'text' || part.text.trim()) ? { role, parts: visible } : undefined;
 }
 
@@ -468,10 +505,11 @@ export async function normalize(
         if (needsFinal.has(message)) return false;
         const shadowTool = shadows.get(message);
         if (projections.has(message)) message.parts = message.parts.filter(part => {
-          if (shadowTool && (part.type !== 'candidate' || !part.id || !shadowFiles.get(shadowTool)?.has(part.id))) return false;
-          if (part.type !== 'candidate' || !part.id) return true;
-          if (visibleIds.has(part.id) || projectedIds.has(part.id)) return false;
-          projectedIds.add(part.id);
+          const id = part.type === 'candidate' ? nativeCandidateId(part) : undefined;
+          if (shadowTool && (!id || !shadowFiles.get(shadowTool)?.has(id))) return false;
+          if (!id) return true;
+          if (visibleIds.has(id) || projectedIds.has(id)) return false;
+          projectedIds.add(id);
           return true;
         });
         return message.parts.length > 0;
@@ -530,7 +568,9 @@ export async function normalize(
           (message.channel && message.channel !== 'final') || (message.recipient && message.recipient !== 'all');
         if (projection) projections.add(normalized);
         else for (const part of normalized.parts) {
-          if (part.type === 'candidate' && part.category === 'generated' && part.id) visibleIds.add(part.id);
+          const id = part.type === 'candidate' && part.category === 'created' && part.kind === 'image'
+            ? nativeCandidateId(part) : undefined;
+          if (id) visibleIds.add(id);
         }
         current.assistants.push(normalized);
       }

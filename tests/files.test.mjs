@@ -2,25 +2,24 @@
 // Licensed under the project's source-available license. See LICENSE.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { unzipSync } from 'fflate';
+import { unzipSync, zipSync } from 'fflate';
 import { JSDOM } from 'jsdom';
 import { collectFiles } from '../src/export/files.ts';
 import { exportConversation, packageFile } from '../src/export/pipeline.ts';
 import { defaults, ExportError, fileLimit, formats, fileCategories } from '../src/shared/model.ts';
 import {
-  assetId, chat, deferred, gif, image, json, multimodal, page, png, record, root, secondAssetId,
-  session, signal, simulated, status,
+  assetId, chat, deferred, estuary, gif, image, json, multimodal, page, png, record, root,
+  sandboxMetadata, sandboxRoute, secondAssetId, session, signal, simulated, status,
 } from './fixtures.mjs';
 
 const firstAsset = '/backend-api/files/download/' + assetId;
 const secondAsset = '/backend-api/files/download/' + secondAssetId;
-const estuary = '/backend-api/estuary/content';
 const absent = 'file_absent123';
 const fixtureSigned = id => 'https://chatgpt.com' + estuary + '?id=' + id + '&sig=fixture-only';
 const fixtureMetadata = id => json({ status: 'success', download_url: fixtureSigned(id) });
 const imageResponse = (bytes, type) => new Response(bytes, { headers: { 'Content-Type': type } });
 const noWarnings = { missing: 0, unsupported: 0, placement: 0, oversized: 0, preview: 0, rendition: 0 };
-const options = { ...defaults, format: 'md', files: { attachments: true, generated: true, web: true },
+const options = { ...defaults, format: 'md', files: { attachments: true, created: true, web: true },
   range: { kind: 'custom', count: '1' } };
 
 function run(route, options, records) {
@@ -86,14 +85,14 @@ test('production pipeline resolves only selected uploads and generated images, p
     [[0, 4], [1, 4], [2, 4], [3, 4], [4, 4]]);
   const archive = unzipSync(new Uint8Array(await blob.arrayBuffer()));
   assert.deepEqual(Object.keys(archive), ['Example title-last-1.md', 'files/attachments/Photo.gif',
-    'files/generated/image-001.png', 'files/generated/image-002.gif']);
+    'files/created/image-001.png', 'files/created/image-002.gif']);
   assert.deepEqual(archive['files/attachments/Photo.gif'], gif);
-  assert.deepEqual(archive['files/generated/image-001.png'], png);
-  assert.deepEqual(archive['files/generated/image-002.gif'], gif);
+  assert.deepEqual(archive['files/created/image-001.png'], png);
+  assert.deepEqual(archive['files/created/image-002.gif'], gif);
   const document = new TextDecoder().decode(archive['Example title-last-1.md']);
   assert.match(document, /before upload\n\n!\[Photo.gif\]\(files\/attachments\/Photo.gif\)\n\nafter upload/);
-  assert.match(document, /## ChatGPT\n\n!\[Image\]\(files\/generated\/image-001.png\)/);
-  assert.match(document, /repeated image\n\n!\[Image\]\(files\/generated\/image-002.gif\)/);
+  assert.match(document, /## ChatGPT\n\n!\[Image\]\(files\/created\/image-001.png\)/);
+  assert.match(document, /repeated image\n\n!\[Image\]\(files\/created\/image-002.gif\)/);
   assert.match(document, /\[Generated image unavailable\]/);
   assert.doesNotMatch(document, /fixture-only|file_example|test-token|fixture-gen/);
 });
@@ -147,14 +146,14 @@ test('bounded image concurrency does not change first-appearance paths or duplic
   let most = 0;
   const conversation = { title: 'Examples', exchanges: [{
     user: { role: 'user', parts: [
-      { type: 'candidate', category: 'attachments', id: assetId },
-      { type: 'candidate', category: 'attachments', id: secondAssetId, boundary: true },
-      { type: 'candidate', category: 'attachments', id: thirdAsset },
-      { type: 'candidate', category: 'attachments', id: assetId },
-      { type: 'candidate', category: 'attachments' },
+      { type: 'candidate', category: 'attachments', kind: 'download', locator: { kind: 'native', id: assetId }},
+      { type: 'candidate', category: 'attachments', kind: 'download', locator: { kind: 'native', id: secondAssetId }, boundary: true },
+      { type: 'candidate', category: 'attachments', kind: 'download', locator: { kind: 'native', id: thirdAsset }},
+      { type: 'candidate', category: 'attachments', kind: 'download', locator: { kind: 'native', id: assetId }},
+      { type: 'candidate', category: 'attachments', kind: 'download' },
     ] }, assistants: [],
   }] };
-  async function nativeFile({ id }, size) {
+  async function nativeFile({ locator: { id } }, size) {
     requested.push(id);
     most = Math.max(most, ++concurrent);
     if (id === thirdAsset) thirdStarted.resolve();
@@ -212,21 +211,21 @@ test('archive limits, unsafe paths and in-progress cancellation fail without a p
   const document = new Blob(['valid content'], { type: 'text/plain' });
   const image = new Blob([png], { type: 'image/png' });
   assert.equal(await packageFile(document, 'Example.txt', [], signal()), document);
-  await assert.rejects(packageFile(document, 'Example.txt', [{ category: 'generated', path: '../image.png', blob: image, presentation: 'image' }], signal()),
+  await assert.rejects(packageFile(document, 'Example.txt', [{ category: 'created', path: '../image.png', blob: image, presentation: 'image' }], signal()),
     { code: 'file' });
   await assert.rejects(packageFile(document, '../Example.txt', [], signal()), { code: 'file' });
   await assert.rejects(packageFile(document, 'Example.txt', [
-    { category: 'generated', path: 'files/generated/image-001.png', blob: image, presentation: 'image' }, { category: 'generated', path: 'files/generated/image-001.png', blob: image, presentation: 'image' },
+    { category: 'created', path: 'files/created/image-001.png', blob: image, presentation: 'image' }, { category: 'created', path: 'files/created/image-001.png', blob: image, presentation: 'image' },
   ], signal()), { code: 'file' });
   await assert.rejects(packageFile(document, 'Example.txt',
-    Array(65_535).fill({ category: 'generated', path: 'files/generated/image-001.png', blob: image, presentation: 'image' }), signal()), { code: 'size' });
+    Array(65_535).fill({ category: 'created', path: 'files/created/image-001.png', blob: image, presentation: 'image' }), signal()), { code: 'size' });
   const chunk = new Blob([new Uint8Array(1024 * 1024)]);
   const overLimit = new Blob(Array(fileLimit / chunk.size + 1).fill(chunk));
   await assert.rejects(packageFile(overLimit, 'Example.txt', [], signal()), { code: 'size' });
 
   const controller = new AbortController();
   const archive = packageFile(new Blob(['example\n'.repeat(200_000)]), 'Example.txt',
-    [{ category: 'generated', path: 'files/generated/image-001.png', blob: image, presentation: 'image' }], controller.signal);
+    [{ category: 'created', path: 'files/created/image-001.png', blob: image, presentation: 'image' }], controller.signal);
   setTimeout(() => controller.abort(), 0);
   await assert.rejects(archive, { name: 'AbortError' });
 });
@@ -259,41 +258,51 @@ function mixedExport(records, options, route, htmlWindow) {
   return { promise, requests, stages };
 }
 
-test('all eight selections fetch and package only visible images of the chosen categories and range', async t => {
+test('all eight selections fetch and package only visible files of the chosen categories and range', async t => {
+  const createdId = 'file_created01';
+  const original = new TextEncoder().encode('A created file.');
   const records = [
     record('old', 'user', multimodal(image('file_outside123'))),
+    record('old-answer', 'assistant', '[Old output](sandbox:/mnt/data/Outside.txt)'),
     record('u', 'user', multimodal('before upload', image(assetId), 'after upload')),
     record('generated-result', 'tool',
       multimodal({ ...image(secondAssetId), metadata: { generation: { gen_id: 'fixture' } } }), {
         status: 'finished_successfully', channel: 'commentary', metadata: { image_gen_title: 'Image created' },
       }),
-    record('a', 'assistant', 'Before ![Caption](' + publicHost + '/reference.gif) after.'),
+    record('a', 'assistant', 'Before ![Caption](' + publicHost + '/reference.gif) after.\n\n' +
+      '[Plan.txt](sandbox:/mnt/data/Plan.txt)'),
   ];
   for (let mask = 0; mask < 8; mask++) {
-    const [attachments, generated, web] = fileCategories.map((_, index) => Boolean(mask & (1 << index)));
-    const files = { attachments, generated, web };
+    const [attachments, created, web] = fileCategories.map((_, index) => Boolean(mask & (1 << index)));
+    const files = { attachments, created, web };
     await t.test(fileCategories.filter(category => files[category]).join(', ') || 'none selected', async () => {
       const { promise, requests, stages } = mixedExport(records, { ...options, files, format: 'json' }, url => {
         if (url.pathname === firstAsset) return fixtureMetadata(assetId);
         if (url.pathname === secondAsset) return fixtureMetadata(secondAssetId);
-        if (url.pathname === estuary) return imageResponse(png, 'image/png');
+        if (url.pathname === sandboxRoute) {
+          assert.equal(url.searchParams.get('message_id'), 'a');
+          assert.equal(url.searchParams.get('sandbox_path'), '/mnt/data/Plan.txt');
+          return sandboxMetadata(createdId, { file_size_bytes: original.length });
+        }
+        if (url.pathname === estuary) return url.searchParams.get('id') === createdId
+          ? imageResponse(original, 'text/plain') : imageResponse(png, 'image/png');
         if (url.pathname === '/reference.gif') return imageResponse(gif, 'image/gif');
         assert.fail('Unexpected image request');
       });
       const { info, blob } = await promise;
-      const selected = [attachments, generated, web].filter(Boolean).length;
+      const selected = [attachments, created, web].filter(Boolean).length + Number(created);
       const name = 'ChatGPT-last-1.json';
       assert.equal(info.files, selected);
       assert.deepEqual(info.warnings, noWarnings);
       assert.equal(info.name, selected ? 'ChatGPT-last-1.zip' : name);
-      assert.doesNotMatch(requests.join('\n'), /file_outside123/);
+      assert.doesNotMatch(requests.join('\n'), /file_outside123|Outside\.txt/);
       const assetRequests = requests.map(url => new URL(url)).filter(url => ![root, session].includes(url.pathname));
       assert.deepEqual(assetRequests.map(url => url.pathname).sort(), [
-        ...(attachments ? [firstAsset, estuary] : []), ...(generated ? [secondAsset, estuary] : []),
+        ...(attachments ? [firstAsset, estuary] : []), ...(created ? [secondAsset, estuary, sandboxRoute, estuary] : []),
         ...(web ? ['/reference.gif'] : []),
       ].sort());
       assert.deepEqual(assetRequests.filter(url => url.pathname === estuary).map(url => url.searchParams.get('id')).sort(),
-        [...(attachments ? [assetId] : []), ...(generated ? [secondAssetId] : [])].sort());
+        [...(attachments ? [assetId] : []), ...(created ? [secondAssetId, createdId] : [])].sort());
       assert.deepEqual(stages.filter(stage => stage.stage === 'files').map(({ done, total }) => [done, total]),
         selected ? Array.from({ length: selected + 1 }, (_, done) => [done, selected]) : []);
       const archive = selected ? unzipSync(new Uint8Array(await blob.arrayBuffer())) : undefined;
@@ -302,7 +311,7 @@ test('all eight selections fetch and package only visible images of the chosen c
       assert.equal(user.parts.at(-1).text, 'after upload');
       const parts = [...user.parts, ...assistants.flatMap(message => message.parts)];
       const fileParts = parts.filter(part => ['file', 'marker'].includes(part.type));
-      assert.equal(fileParts.length, 3);
+      assert.equal(fileParts.length, 4);
       const labels = ['Attachment', 'Generated image', 'Web image'];
       for (const [index, category] of fileCategories.entries()) {
         const part = fileParts[index];
@@ -316,6 +325,15 @@ test('all eight selections fetch and package only visible images of the chosen c
           assert.deepEqual(part, { type: 'marker', reason: 'omitted',
             description: labels[index] + (selected ? ' omitted (category not selected)' : ' omitted (file export disabled)') });
         }
+      }
+      const document = fileParts[3];
+      if (created) {
+        assert.deepEqual(document, { type: 'file', category: 'created', name: 'Plan.txt',
+          path: 'files/created/Plan.txt', mediaType: 'text/plain', presentation: 'link' });
+        assert.deepEqual(archive[document.path], original);
+      } else {
+        assert.deepEqual(document, { type: 'marker', reason: 'omitted', description: 'Created file “Plan.txt”' +
+          (selected ? ' omitted (category not selected)' : ' omitted (file export disabled)') });
       }
       assert.ok(parts.some(part => part.text?.includes('Caption')));
       assert.ok(parts.some(part => part.text?.includes(' after.')));
@@ -357,11 +375,11 @@ test('enabled categories without candidates skip collection and preserve omissio
 test('shared file identities never borrow unchecked fallbacks or render unchecked occurrences as saved', async () => {
   const conversation = { title: 'Examples', exchanges: [{
     user: { role: 'user', parts: [
-      { type: 'candidate', category: 'attachments', id: assetId },
-      { type: 'candidate', category: 'attachments', caption: 'Missing locator' },
+      { type: 'candidate', category: 'attachments', kind: 'download', locator: { kind: 'native', id: assetId }},
+      { type: 'candidate', category: 'attachments', kind: 'download', caption: 'Missing locator' },
     ] },
     assistants: [{ role: 'assistant', parts: [
-      { type: 'candidate', category: 'web', id: assetId, boundary: true,
+      { type: 'candidate', category: 'web', kind: 'image', locator: { kind: 'native', id: assetId }, boundary: true,
         rendition: publicHost + '/rendition.gif', preview: publicHost + '/preview.gif', caption: 'Web duplicate' },
       { type: 'marker', reason: 'unsupported' },
     ] }],
@@ -370,7 +388,7 @@ test('shared file identities never borrow unchecked fallbacks or render unchecke
     const requests = [];
     const progress = [];
     const result = await collectFiles(conversation, { ...defaults.files, attachments: true, web }, {
-      async nativeFile({ id }, size) {
+      async nativeFile({ locator: { id } }, size) {
         requests.push(id);
         if (!success) throw new ExportError('denied');
         size(png.length);
@@ -626,18 +644,212 @@ test('attachment metadata and file pointers preserve ownership, visible occurren
     } }),
   ]] }, signal());
   const [{ user, assistants }] = result.exchanges;
-  const expected = { type: 'candidate', category: 'attachments', id: assetId,
+  const expected = { type: 'candidate', category: 'attachments', kind: 'download', locator: { kind: 'native', id: assetId },
     name: 'Résumé.pdf', mediaType: 'application/pdf', size: 42 };
   assert.deepEqual(user.parts, [
     { type: 'text', text: 'before' }, expected, { type: 'text', text: 'between' }, expected,
     { type: 'marker', reason: 'unsupported', description: 'Audio content is not supported' },
-    { type: 'candidate', category: 'attachments' }, { type: 'text', text: 'after' },
-    { type: 'candidate', category: 'attachments', id: secondAssetId, name: '録音.mp3', mediaType: 'audio/mpeg', size: 6 },
-    { type: 'candidate', category: 'attachments', name: 'Missing.docx' },
-    { type: 'candidate', category: 'attachments', name: 'Other.zip' },
-    { type: 'candidate', category: 'attachments', id: 'file_unknown001', name: 'opaque', mediaType: 'application/vnd.example.type' },
+    { type: 'candidate', category: 'attachments', kind: 'download' }, { type: 'text', text: 'after' },
+    { type: 'candidate', category: 'attachments', kind: 'download', locator: { kind: 'native', id: secondAssetId }, name: '録音.mp3', mediaType: 'audio/mpeg', size: 6 },
+    { type: 'candidate', category: 'attachments', kind: 'download', name: 'Missing.docx' },
+    { type: 'candidate', category: 'attachments', kind: 'download', name: 'Other.zip' },
+    { type: 'candidate', category: 'attachments', kind: 'download', locator: { kind: 'native', id: 'file_unknown001' }, name: 'opaque', mediaType: 'application/vnd.example.type' },
   ]);
   assert.deepEqual(assistants, [{ role: 'assistant', parts: [{ type: 'text', text: 'answer' }] }]);
+});
+
+test('Created links keep inline positions, owners and file names', async () => {
+  const { normalize } = await import('../src/conversation/extraction.ts');
+  const expectedPath = '/mnt/data/Résumé draft(1).txt';
+  const output = [
+    '- Before [get the report][report] after.',
+    '',
+    '| Download | Status |',
+    '| --- | --- |',
+    '| [again](sandbox:///mnt/data/R%C3%A9sum%C3%A9\\ draft\\(1\\).txt) | saved |',
+    '',
+    '[report]: <sandbox:/mnt/data/R%C3%A9sum%C3%A9%20draft(1).txt> "Report caption"',
+    '[useful]: https://example.com/source',
+    '',
+    '[External reference][useful], [external PDF](https://example.com/unrelated.pdf), bare sandbox:/mnt/data/bare.txt.',
+    '',
+    '~~~mermaid',
+    'flowchart LR; A --> B; click A "[fake](sandbox:/mnt/data/fence.txt)"',
+    '~~~',
+    '',
+    'Literal \x60[x](sandbox:/mnt/data/code.txt)\x60 and $[x](sandbox:/mnt/data/math.txt)$.',
+    '',
+    '[Malformed](sandbox:/mnt/data/bad%2G.txt) [Traversal](sandbox:/mnt/data/%2e%2e/secret.txt)',
+    '[Host](sandbox://untrusted.test/mnt/data/file.txt) [Other root](sandbox:/tmp/file.txt)',
+    '[Query](sandbox:/mnt/data/file.txt?key=x) [Fragment](sandbox:/mnt/data/file.txt#tag)',
+  ].join('\n');
+  const result = await normalize({ title: 'Created', chunks: [[
+    record('u', 'user', '[user syntax](sandbox:/mnt/data/user.txt)'),
+    record('a1', 'assistant', output, { metadata: { attachments: [{ id: assetId, name: 'Input.pdf' }] } }),
+    record('tool', 'tool', '[hidden](sandbox:/mnt/data/tool.txt)'),
+    record('draft', 'assistant', '[draft](sandbox:/mnt/data/draft.txt)', { channel: 'commentary' }),
+    record('a2', 'assistant', '[Latest](sandbox:/mnt/data/R%C3%A9sum%C3%A9%20draft%281%29.txt)'),
+    record(undefined, 'assistant', '[Unknown owner](sandbox:/mnt/data/file.txt)'),
+  ]] }, signal());
+  const [{ user, assistants }] = result.exchanges;
+  assert.deepEqual(user.parts, [{ type: 'text', text: '[user syntax](sandbox:/mnt/data/user.txt)' }]);
+  assert.equal(assistants.length, 3);
+  const candidates = assistants.flatMap(message => message.parts).filter(part => part.type === 'candidate');
+  assert.deepEqual(candidates.slice(0, 2), [
+    { type: 'candidate', category: 'created', kind: 'download', locator: { kind: 'sandbox', messageId: 'a1', path: expectedPath },
+      name: 'Résumé draft(1).txt', label: 'get the report', caption: 'Report caption', join: true },
+    { type: 'candidate', category: 'created', kind: 'download', locator: { kind: 'sandbox', messageId: 'a1', path: expectedPath },
+      name: 'Résumé draft(1).txt', label: 'again', join: true },
+  ]);
+  assert.deepEqual(candidates.filter(part => part.locator).map(part => part.locator.messageId), ['a1', 'a1', 'a2']);
+  assert.deepEqual(candidates.filter(part => !part.locator).map(part => part.label),
+    ['Malformed', 'Traversal', 'Host', 'Other root', 'Query', 'Fragment', 'Unknown owner']);
+  const text = assistants[0].parts.filter(part => part.type === 'text').map(part => part.text).join('');
+  assert.match(text, /- Before  after\./);
+  assert.match(text, /\|  \| saved \|/);
+  assert.match(text, /\[useful\]: https:\/\/example\.com\/source/);
+  assert.match(text, /flowchart LR; A --> B; click A "\[fake\]\(sandbox:\/mnt\/data\/fence\.txt\)"/);
+  for (const literal of ['bare', 'code', 'math']) assert.ok(text.includes('sandbox:/mnt/data/' + literal + '.txt'));
+  assert.doesNotMatch(text, /\[report\]:|Input\.pdf|sandbox:\/mnt\/data\/(?:draft|tool)\.txt/);
+});
+
+test('Created historical files keep original bytes and labels in all four formats', async () => {
+  const path = '/mnt/data/results/Résumé (final) #100%.txt';
+  const href = 'sandbox:/mnt/data/results/R%C3%A9sum%C3%A9%20%28final%29%20%23100%25.txt';
+  const versions = [
+    { owner: 'answer-first', id: 'file_revision01', data: '\ufeffFirst version\r\nΕλληνικά\r\n' },
+    { owner: 'answer-next', id: 'file_revision02', data: 'Second version\nעברית\n' },
+  ];
+  const records = [
+    record('u1', 'user', 'Make a report'),
+    record('answer-first', 'assistant', '- Before [first draft][report] after. Again [get it](' + href + ').\n\n' +
+      '[report]: ' + href + ' "Source report"\n\n[public link](https://example.com/report)'),
+    record('u2', 'user', 'Revise the report'),
+    record('answer-next', 'assistant', '| Output | Status |\n| --- | --- |\n| [latest draft](' + href + ') | ready |'),
+    record('a3', 'assistant', multimodal('[screenshot](sandbox:/mnt/data/image-001.png)', image(secondAssetId))),
+    record('a4', 'assistant', '[empty](sandbox:/mnt/data/empty.txt)'),
+    record('a5', 'assistant', '[archive](sandbox:/mnt/data/Results.zip)'),
+  ];
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const originalZip = zipSync({ 'results.csv': encoder.encode('Scenario,Result\nBaseline,Pass\n') });
+  const { window } = new JSDOM();
+  try {
+    for (const format of formats) {
+      const { promise, requests } = mixedExport(records, { ...options, format, range: { kind: 'all' } }, (url, request) => {
+        if (url.pathname === secondAsset) return fixtureMetadata(secondAssetId);
+        if (url.pathname === sandboxRoute) {
+          assert.equal(request.headers.get('chatgpt-account-id'), 'fixture-account');
+          assert.equal(request.headers.get('Accept'), 'application/json');
+          const owner = url.searchParams.get('message_id');
+          const version = versions.find(entry => entry.owner === owner);
+          if (owner === 'a3') {
+            assert.equal(url.searchParams.get('sandbox_path'), '/mnt/data/image-001.png');
+            return sandboxMetadata('file_createdpng', { file_size_bytes: png.length });
+          }
+          if (owner === 'a4') {
+            assert.equal(url.searchParams.get('sandbox_path'), '/mnt/data/empty.txt');
+            return sandboxMetadata('file_createdzero', { file_size_bytes: 0 });
+          }
+          if (owner === 'a5') {
+            assert.equal(url.searchParams.get('sandbox_path'), '/mnt/data/Results.zip');
+            return sandboxMetadata('file_createdzip', { file_size_bytes: originalZip.length });
+          }
+          assert.equal(url.searchParams.get('sandbox_path'), path);
+          assert.ok(version);
+          return sandboxMetadata(version.id, owner === 'answer-first'
+            ? { metadata: { file_id: version.id }, file_name: 'Report.Final.txt', file_size_bytes: encoder.encode(version.data).length }
+            : {});
+        }
+        assert.equal(url.pathname, estuary);
+        const id = url.searchParams.get('id');
+        if (id === secondAssetId || id === 'file_createdpng') return imageResponse(png, 'image/png');
+        if (id === 'file_createdzero') return new Response(null);
+        if (id === 'file_createdzip') return new Response(originalZip);
+        const version = versions.find(entry => entry.id === id);
+        assert.ok(version);
+        return new Response(encoder.encode(version.data), { headers: id === versions[0].id
+          ? { 'Content-Type': 'text/plain' }
+          : { 'Content-Type': 'text/plain', 'Content-Disposition': "attachment; filename*=UTF-8''Report.Final.txt" } });
+      }, window);
+      const { blob, info } = await promise;
+      assert.equal(info.files, 6);
+      assert.deepEqual(info.warnings, noWarnings);
+      const lookups = requests.map(value => new URL(value)).filter(url => url.pathname === sandboxRoute);
+      assert.deepEqual(lookups.map(url => url.searchParams.get('message_id')), ['answer-first', 'answer-next', 'a3', 'a4', 'a5']);
+      assert.ok(lookups.every(url => !url.searchParams.has('download_intent')));
+      assert.match(lookups[0].search, /sandbox_path=%2Fmnt%2Fdata%2Fresults%2FR%C3%A9sum%C3%A9\+%28final%29\+%23100%25.txt/);
+      const archive = unzipSync(new Uint8Array(await blob.arrayBuffer()));
+      const filepath = 'files/created/Report.Final.txt';
+      const revisedPath = 'files/created/Report.Final (2).txt';
+      assert.deepEqual(Object.keys(archive), ['ChatGPT.' + format, filepath, revisedPath,
+        'files/created/image-001.png', 'files/created/image-002.png', 'files/created/empty.txt', 'files/created/Results.zip']);
+      assert.deepEqual(archive[filepath], encoder.encode(versions[0].data));
+      assert.deepEqual(archive[revisedPath], encoder.encode(versions[1].data));
+      assert.deepEqual(archive['files/created/empty.txt'], new Uint8Array());
+      assert.deepEqual(archive['files/created/Results.zip'], originalZip);
+      const rendered = decoder.decode(archive['ChatGPT.' + format]);
+      assert.doesNotMatch(rendered, /sandbox:|fixture-only|answer-first|file_revision|^\[report\]:/m);
+      assert.match(rendered, /first draft/);
+      assert.match(rendered, /get it/);
+      assert.match(rendered, /Source report/);
+      if (format === 'txt') {
+        assert.match(rendered, /- Before first draft \[File: files\/created\/Report\.Final\.txt\].* after\./);
+        assert.match(rendered, /\| latest draft \[File: files\/created\/Report\.Final \(2\)\.txt\].* \| ready \|/);
+      } else if (format === 'md') {
+        assert.match(rendered, /\[first draft\]\(files\/created\/Report\.Final\.txt\)/);
+        assert.match(rendered, /\[latest draft\]\(files\/created\/Report\.Final%20%282%29\.txt\)/);
+        assert.match(rendered, /!\[Image\]\(files\/created\/image-002\.png\)/);
+      } else if (format === 'json') {
+        const parsed = JSON.parse(rendered);
+        assert.equal(parsed.schemaVersion, 3);
+        const files = parsed.exchanges.flatMap(exchange => exchange.assistants.flatMap(m => m.parts))
+          .filter(part => part.type === 'file');
+        assert.deepEqual(files.slice(0, 3), [
+          { type: 'file', category: 'created', name: 'first draft', path: filepath, mediaType: 'text/plain', presentation: 'link' },
+          { type: 'file', category: 'created', name: 'get it', path: filepath, mediaType: 'text/plain', presentation: 'link' },
+          { type: 'file', category: 'created', name: 'latest draft', path: revisedPath, mediaType: 'text/plain', presentation: 'link' },
+        ]);
+      } else {
+        const doc = new window.DOMParser().parseFromString(rendered, 'text/html');
+        assert.equal(doc.querySelector('li a[download]').textContent, 'first draft');
+        assert.equal(doc.querySelector('td a[download]').getAttribute('href'), 'files/created/Report.Final%20%282%29.txt');
+        assert.ok(doc.querySelector('a[href="https://example.com/report"]:not([download])'));
+        assert.ok(doc.querySelector('img[src="files/created/image-002.png"]'));
+      }
+    }
+  } finally { window.close(); }
+});
+
+test('failed Created references preserve readable labels, with no active or guessed fallback links', async () => {
+  const records = [
+    record('u', 'user', 'Keep the prior discussion.'),
+    record('expired', 'assistant', 'Before [my first draft][draft] after.\n\n' +
+      '[draft]: sandbox:/mnt/data/Report.pdf\n\n[External PDF](https://example.com/guide.pdf)'),
+    record('card-only', 'assistant', {
+      content_type: 'file_asset_pointer', asset_pointer: 'file-service://file_unverified',
+      name: 'Another file.docx',
+    }),
+  ];
+  for (const created of [false, true]) {
+    const { promise, requests } = mixedExport(records, { ...options, files: { ...defaults.files, created } }, url => {
+      assert.equal(url.pathname, sandboxRoute);
+      return Response.json({ detail: 'ace_pod_expired' }, { status: 404 });
+    });
+    const { info, blob } = await promise;
+    assert.deepEqual(requests.filter(value => ![root, session].includes(new URL(value).pathname))
+      .map(value => new URL(value).pathname), created ? [sandboxRoute] : []);
+    assert.equal(info.files, 0);
+    assert.equal(info.messages, 3);
+    assert.deepEqual(info.warnings, { ...noWarnings, missing: created ? 2 : 0 });
+    assert.equal(blob.type, 'text/markdown;charset=utf-8');
+    const transcript = await blob.text();
+    assert.match(transcript, /Keep the prior discussion/);
+    assert.match(transcript, /Before .*Created file “Report\.pdf” .*\(my first draft\) after\./);
+    assert.match(transcript, /Created file “Another file\.docx”/);
+    assert.match(transcript, /\[External PDF\]\(https:\/\/example\.com\/guide\.pdf\)/);
+    assert.doesNotMatch(transcript, /sandbox:|file_unverified|^\[draft\]:|files\/created\//m);
+  }
 });
 
 test('mixed archive bytes and encoded attachment references agree in all four formats', async () => {
@@ -696,7 +908,7 @@ test('mixed archive bytes and encoded attachment references agree in all four fo
       const archive = unzipSync(new Uint8Array(await blob.arrayBuffer()));
       const documentName = 'ChatGPT-last-1.' + format;
       assert.deepEqual(Object.keys(archive), [documentName, ...entries.map(file => 'files/attachments/' + file.name),
-        'files/web/image-001.gif', 'files/generated/image-001.png']);
+        'files/web/image-001.gif', 'files/created/image-001.png']);
       for (const file of entries) assert.deepEqual(archive['files/attachments/' + file.name], file.bytes);
       const transcript = new TextDecoder().decode(archive[documentName]);
       assert.match(transcript, /Unavailable\.xlsx/);
@@ -712,7 +924,7 @@ test('mixed archive bytes and encoded attachment references agree in all four fo
       } else if (format === 'json') {
         const result = JSON.parse(transcript);
         const parts = result.exchanges[0].user.parts;
-        assert.equal(result.schemaVersion, 2);
+        assert.equal(result.schemaVersion, 3);
         assert.deepEqual(parts.slice(0, 3), [
           { type: 'text', text: '**Before**' },
           { type: 'file', category: 'attachments', path: literalPath, name: filename, mediaType: 'application/gzip',
@@ -728,7 +940,7 @@ test('mixed archive bytes and encoded attachment references agree in all four fo
         assert.equal(doc.querySelector('a').getAttribute('href'), renderedPath);
         assert.equal(doc.querySelector('a').textContent, filename);
         assert.deepEqual([...doc.querySelectorAll('img')].map(node => node.getAttribute('src')),
-          ['files/attachments/Photo.PNG', 'files/web/image-001.gif', 'files/generated/image-001.png']);
+          ['files/attachments/Photo.PNG', 'files/web/image-001.gif', 'files/created/image-001.png']);
         assert.ok(doc.querySelector('a[href="files/attachments/Active.html"][download]'));
         assert.ok(!doc.querySelector('a[href="https://example.test/guide"][download]'));
         assert.ok(doc.querySelector('a[href="https://example.test/guide"]'));
@@ -820,11 +1032,11 @@ test('in-flight aggregate size failure aborts the other active transfer and leav
   const requests = [];
   const conversation = { title: 'Examples', exchanges: [{
     user: { role: 'user', parts: Array.from({ length: 6 }, (_, index) =>
-      ({ type: 'candidate', category: 'attachments', id: 'file_fixture0' + index })) },
+      ({ type: 'candidate', category: 'attachments', kind: 'download', locator: { kind: 'native', id: 'file_fixture0' + index }})) },
     assistants: [],
   }] };
   const promise = collectFiles(conversation, options.files, {
-    async nativeFile({ id }, size, transferSignal) {
+    async nativeFile({ locator: { id } }, size, transferSignal) {
       const index = Number(id.at(-1));
       requests.push(index);
       if (index < 3) {

@@ -34,8 +34,8 @@ const knownExtensions = new Map([
 export function archivePath(path: string, category: FileCategory): boolean {
   const [root, folder, name, ...rest] = path.split('/');
   if (root !== 'files' || folder !== category || !name || rest.length || !safeBasename(name)) return false;
-  if (category === 'attachments') return true;
-  if (category !== 'generated' && category !== 'web') return false;
+  if (category === 'attachments' || category === 'created') return true;
+  if (category !== 'web') return false;
   const index = /^image-(\d{3,5})\.(?:png|jpg|gif|webp|avif|bmp)$/.exec(name)?.[1];
   const number = Number(index);
   return number > 0 && number < archiveEntryLimit && index === String(number).padStart(3, '0');
@@ -51,15 +51,17 @@ export function archiveKey(path: string): string {
   return path.normalize('NFC').toUpperCase().toLowerCase();
 }
 
-function displayName(candidate: FileCandidate): string | undefined {
-  return candidate.name?.split(/[\\/]/u).at(-1)
+function displayName(name: string | undefined): string | undefined {
+  return name?.split(/[\\/]/u).at(-1)
     ?.replace(/[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/gu, '').trim() || undefined;
 }
 
-function attachmentPath(
-  name: string | undefined, number: string, type: string | undefined, paths: Set<string>, suffixes: Map<string, number>,
+function namedPath(
+  category: FileCategory, name: string | undefined, number: string, type: string | undefined,
+  paths: Set<string>, suffixes: Map<string, number>,
 ): string {
-  const fallback = 'attachment-' + number;
+  const directory = 'files/' + category + '/';
+  const fallback = (category === 'attachments' ? 'attachment-' : 'file-') + number;
   const original = cleanBasename(name ?? '');
   const dot = original.lastIndexOf('.');
   const extension = dot > 0 && new TextEncoder().encode(original.slice(dot)).length <= 32 ? original.slice(dot) : '';
@@ -69,14 +71,14 @@ function attachmentPath(
   const unnamed = proposed === extension;
   const suffix = extension || (unnamed && known ? '.' + known : '');
   const first = unnamed ? fallback + suffix : proposed;
-  const key = archiveKey(first);
-  let path = 'files/attachments/' + first;
-  if (paths.has(archiveKey(path))) {
+  let path = directory + first;
+  const key = archiveKey(path);
+  if (paths.has(key)) {
     // Keep the same stem when its unsuffixed form had to use the fallback.
     const stem = suffix ? first.slice(0, -suffix.length) : first;
     let index = suffixes.get(key) ?? 2;
     do {
-      path = 'files/attachments/' + portableBasename(stem, ' (' + index++ + ')' + suffix, fallback);
+      path = directory + portableBasename(stem, ' (' + index++ + ')' + suffix, fallback);
     } while (paths.has(archiveKey(path)));
     suffixes.set(key, index);
   }
@@ -112,18 +114,26 @@ async function imageExtension(blob: Blob): Promise<ImageExtension | undefined> {
   return undefined;
 }
 
-type Acquisition = Pick<ReturnType<typeof createAcquisition>, 'nativeFile' | 'publicImage' | 'check'>;
+type Acquisition = Pick<ReturnType<typeof createAcquisition>, 'nativeFile' | 'sandboxFile' | 'publicImage' | 'check'>;
 interface AcquiredFile {
   blob: Blob;
+  name?: string;
   extension?: ImageExtension;
   fallback?: 'rendition' | 'preview';
 }
 type Outcome = AcquiredFile | 'oversized' | 'unavailable';
 
 function identity(candidate: FileCandidate): string | undefined {
-  const source = fileId(candidate.id) ? 'native:' + candidate.id : candidate.category === 'web'
-    ? publicImageUrl(candidate.url)?.href ?? publicImageUrl(candidate.rendition)?.href ?? publicImageUrl(candidate.preview)?.href
-    : undefined;
+  const locator = candidate.locator;
+  let source: string | undefined;
+  if (locator?.kind === 'native' && fileId(locator.id)) source = 'native:' + locator.id;
+  else if (locator?.kind === 'sandbox' && candidate.category === 'created' && candidate.kind === 'download') {
+    // The queue belongs to one bound conversation.
+    source = 'sandbox:' + JSON.stringify([locator.messageId, locator.path]);
+  } else if (candidate.category === 'web') {
+    source = (locator?.kind === 'web' ? publicImageUrl(locator.url)?.href : undefined) ??
+      publicImageUrl(candidate.rendition)?.href ?? publicImageUrl(candidate.preview)?.href;
+  }
   return source === undefined ? undefined : candidate.category + ':' + source;
 }
 
@@ -155,7 +165,7 @@ export async function collectFiles(
       } else if (part.category === 'web') {
         if (part.rendition && !previous.rendition) previous.rendition = part.rendition;
         if (part.preview && !previous.preview) previous.preview = part.preview;
-      } else if (part.category === 'attachments') {
+      } else if (part.kind === 'download' && part.locator?.kind === 'native') {
         if (part.size !== undefined && previous.size === undefined) previous.size = part.size;
         if (part.mediaType && !previous.mediaType) previous.mediaType = part.mediaType;
         if (part.name && !previous.name) previous.name = part.name;
@@ -164,7 +174,7 @@ export async function collectFiles(
   }
 
   const files: CollectedFile[] = [];
-  const resolved = new Map<string, CollectedFile | 'oversized'>();
+  const resolved = new Map<string, { file: CollectedFile; name?: string } | 'oversized'>();
   const total = candidates.size + unresolvable;
   if (total) {
     const queue = [...candidates];
@@ -196,15 +206,18 @@ export async function collectFiles(
           if (!entry) throw new ExportError('file');
           const [, candidate] = entry;
           let oversized = candidate.size !== undefined && candidate.size > individualFileLimit;
-          async function read(fetch: () => Promise<Blob>, fallback?: 'rendition' | 'preview'): Promise<AcquiredFile | undefined> {
+          async function read(
+            fetch: () => Promise<Blob | { blob: Blob; name: string }>, fallback?: 'rendition' | 'preview',
+          ): Promise<AcquiredFile | undefined> {
             try {
-              const blob = await fetch();
+              const response = await fetch();
+              const { blob, name } = response instanceof Blob ? { blob: response, name: undefined } : response;
               const extension = await imageExtension(blob);
               transferSignal.throwIfAborted();
               source.check();
-              if (candidate.category === 'attachments' || extension) {
+              if (candidate.kind === 'download' || extension) {
                 pendingBytes = 0; // This reservation now belongs to the saved entry.
-                return { blob, ...(extension ? { extension } : {}), ...(fallback ? { fallback } : {}) };
+                return { blob, ...(name ? { name } : {}), ...(extension ? { extension } : {}), ...(fallback ? { fallback } : {}) };
               }
             } catch (error) {
               transferSignal.throwIfAborted();
@@ -217,10 +230,16 @@ export async function collectFiles(
             trackSize(0);
             return undefined;
           }
-          const { id, url, rendition, preview } = candidate;
-          let result = fileId(id) ? await read(() => source.nativeFile(candidate, trackSize, transferSignal))
-            : candidate.category === 'web' && url
-              ? await read(() => source.publicImage(url, trackSize, transferSignal)) : undefined;
+          const { locator, rendition, preview } = candidate;
+          const url = locator?.kind === 'web' ? locator.url : undefined;
+          let result: AcquiredFile | undefined;
+          if (locator?.kind === 'native') {
+            result = await read(() => source.nativeFile(candidate, trackSize, transferSignal));
+          } else if (locator?.kind === 'sandbox' && candidate.category === 'created' && candidate.kind === 'download') {
+            result = await read(() => source.sandboxFile(locator, trackSize, transferSignal));
+          } else if (candidate.category === 'web' && url) {
+            result = await read(() => source.publicImage(url, trackSize, transferSignal));
+          }
           if (!result && candidate.category === 'web') {
             const original = publicImageUrl(url)?.href;
             const full = publicImageUrl(rendition)?.href;
@@ -250,28 +269,38 @@ export async function collectFiles(
     if (failure) throw controller.signal.reason;
     const paths = new Set<string>();
     const suffixes = new Map<string, number>();
-    const counts = { attachments: 0, generated: 0, web: 0 };
+    const images = { attachments: 0, created: 0, web: 0 };
+    const downloads = { attachments: 0, created: 0, web: 0 };
     for (const [index, [key, candidate]] of queue.entries()) {
       if (index % 128 === 0) await yieldToBrowser(signal);
       const result = results[index];
       if (result === 'oversized') resolved.set(key, result);
       if (!result || typeof result === 'string') continue;
       const { blob, extension } = result;
-      const { category } = candidate;
+      const { category, kind } = candidate;
       const type = extension ? imageTypes[extension] : blob.type && blob.type !== 'application/octet-stream' ? blob.type : undefined;
-      const number = String(++counts[category]).padStart(3, '0');
-      const path = category === 'attachments' ? attachmentPath(displayName(candidate), number, type, paths, suffixes)
-        : 'files/' + category + '/image-' + number + '.' + extension;
+      const name = displayName(result.name) ?? displayName(candidate.name);
+      let path: string;
+      if (kind === 'download') {
+        const number = String(++downloads[category]).padStart(3, '0');
+        path = namedPath(category, name, number, type, paths, suffixes);
+      } else {
+        if (!extension) throw new ExportError('file');
+        do {
+          const number = String(++images[category]).padStart(3, '0');
+          path = 'files/' + category + '/image-' + number + '.' + extension;
+        } while (paths.has(archiveKey(path)));
+      }
       if (!archivePath(path, category) || paths.has(archiveKey(path))) throw new ExportError('file');
       paths.add(archiveKey(path));
       // Preserve the original basename. A conflicting or missing extension
       // can make otherwise recognizable bytes unsuitable for local embedding.
-      const inline = extension && (category !== 'attachments' || path.toLowerCase().endsWith('.' + extension) ||
+      const inline = extension && (kind === 'image' || path.toLowerCase().endsWith('.' + extension) ||
         extension === 'jpg' && path.toLowerCase().endsWith('.jpeg'));
       const file: CollectedFile = { category, path, blob, presentation: inline ? 'image' : 'link',
         ...(type ? { mediaType: type } : {}) };
       files.push(file);
-      resolved.set(key, file);
+      resolved.set(key, { file, ...(result.name && name ? { name } : {}) });
     }
   }
 
@@ -279,26 +308,31 @@ export async function collectFiles(
   function outputParts(candidate: FileCandidate): Part[] {
     const selected = selection[candidate.category];
     const key = selected ? identity(candidate) : undefined;
-    const file = key ? resolved.get(key) : undefined;
+    const result = key ? resolved.get(key) : undefined;
     const placement = candidate.join ? { join: true as const } : {};
-    const name = displayName(candidate);
-    const label = candidate.category === 'attachments' ? 'Attachment'
-      : candidate.category === 'generated' ? 'Generated image' : 'Web image';
+    const name = displayName(candidate.name);
+    const label = candidate.category === 'attachments' ? 'Attachment' : candidate.category === 'web' ? 'Web image'
+      : candidate.kind === 'image' ? 'Generated image' : 'Created file';
+    const context = [candidate.caption, candidate.provenance];
     let output: Part;
-    if (file && file !== 'oversized') {
-      const { path, category, mediaType, presentation } = file;
+    if (result && result !== 'oversized') {
+      const { path, category, mediaType, presentation } = result.file;
+      const originalName = result.name ?? name;
+      if (candidate.label && originalName && candidate.label !== originalName) context.unshift(originalName);
       const reference: FileReference = {
-        type: 'file', category, path, presentation, name: name ?? (category === 'attachments' ? path.split('/').at(-1) ?? label : 'Image'),
+        type: 'file', category, path, presentation,
+        name: candidate.label ?? originalName ?? (candidate.kind === 'download' ? path.split('/').at(-1) ?? label : 'Image'),
         ...(mediaType ? { mediaType } : {}), ...placement,
       };
       output = reference;
     } else {
       const description = label + (name ? ' “' + name + '”' : '') + (selected
-        ? file === 'oversized' ? ' unavailable (exceeds 64 MiB)' : ' unavailable'
+        ? result === 'oversized' ? ' unavailable (exceeds 64 MiB)' : ' unavailable'
         : enabled ? ' omitted (category not selected)' : ' omitted (file export disabled)');
+      if (candidate.label && candidate.label !== name) context.unshift(candidate.label);
       output = { type: 'marker', reason: selected ? 'unavailable' : 'omitted', description, ...placement };
     }
-    const description = [candidate.caption, candidate.provenance].filter(Boolean).join(' · ');
+    const description = context.filter(Boolean).join(' · ');
     return description ? [output, { type: 'text', text: ' (' + description + ')', join: true, literal: true }] : [output];
   }
 

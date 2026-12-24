@@ -101,6 +101,27 @@ function safeLink(value: string): boolean {
 
 // Parse links even when they can only be represented as literal destinations.
 markdown.validateLink = () => true;
+const sandboxUrl = /^sandbox:/i;
+const normalizeLink = markdown.normalizeLink.bind(markdown);
+// The sandbox validator must see the original percent escapes and delimiters.
+markdown.normalizeLink = value => sandboxUrl.test(value) ? value : normalizeLink(value);
+const parseDestination = markdown.helpers.parseLinkDestination;
+markdown.helpers.parseLinkDestination = (source, start, end) => {
+  if (!/^<?sandbox:/i.test(source.slice(start, start + 9))) return parseDestination(source, start, end);
+  const raw = source.slice(start, end);
+  const escaped = [...raw.matchAll(/\\ /g)];
+  if (!escaped.length) return parseDestination(source, start, end);
+  // Accept escaped spaces without changing the parser's link boundaries.
+  const encoded = raw.replace(/\\ /g, '%20');
+  const parsed = parseDestination(encoded, 0, encoded.length);
+  if (!parsed.ok) return parsed;
+  let added = 0;
+  for (const match of escaped) {
+    if (match.index + added >= parsed.pos) break;
+    added++;
+  }
+  return { ...parsed, pos: start + parsed.pos - added };
+};
 function localPresentation(files: unknown, value: string): unknown {
   return files instanceof Map ? object(files.get(value))?.presentation : undefined;
 }
@@ -147,6 +168,8 @@ function trackInline(ruleName: string, tokenType: string): void {
   });
 }
 trackInline('image', 'image');
+trackInline('link', 'link_open');
+trackInline('autolink', 'link_open');
 trackInline('backticks', 'code_inline');
 
 markdown.core.ruler.before('strip_references', 'reference_positions', state => {
@@ -155,10 +178,14 @@ markdown.core.ruler.before('strip_references', 'reference_positions', state => {
 
 export interface SourceSpan { start: number; end: number }
 interface MarkdownImage extends SourceSpan { url: string; caption?: string }
+interface SandboxLink extends SourceSpan { url: string; label?: string; caption?: string }
 export function markdownSource(source: string): {
   images: MarkdownImage[]; code: SourceSpan[]; imageDefinitions: (SourceSpan & { sharedUrl?: string })[];
+  sandboxLinks: SandboxLink[]; sandboxDefinitions: SourceSpan[];
 } {
-  const result: ReturnType<typeof markdownSource> = { images: [], code: [], imageDefinitions: [] };
+  const result: ReturnType<typeof markdownSource> = {
+    images: [], code: [], imageDefinitions: [], sandboxLinks: [], sandboxDefinitions: [],
+  };
   const env: { scanSource: true; sourceDefinitions?: Token[]; references?: Record<string, { href: string; title: string }> } = { scanSource: true };
   const tokens = markdown.parse(source, env);
   const offsets = [0];
@@ -221,7 +248,7 @@ export function markdownSource(source: string): {
       const relative = position - line.start;
       return line.offset + relative + line.escapes.filter(escape => escape < relative).length;
     }
-    for (const inner of token.children) {
+    for (const [index, inner] of token.children.entries()) {
       const meta = object(inner.meta);
       const label = text(meta?.label);
       if (inner.type === 'link_open' && label) links.add(label);
@@ -230,6 +257,18 @@ export function markdownSource(source: string): {
       const end = sourceOffset(meta.end);
       if (start === undefined || end === undefined || start >= end) continue;
       if (inner.type === 'code_inline' || inner.type === 'math_source') result.code.push({ start, end });
+      if (inner.type === 'link_open') {
+        const url = String(inner.attrGet('href') ?? '');
+        if (sandboxUrl.test(url)) {
+          const close = token.children.findIndex((child, position) =>
+            position > index && child.type === 'link_close' && child.level === inner.level);
+          const label = close < 0 ? '' : token.children.slice(index + 1, close).map(child =>
+            child.type === 'code_inline' || child.type === 'math_source' ? child.content :
+              markdown.renderer.renderInlineAsText([child], markdown.options, {})).join('').trim();
+          const caption = text(inner.attrGet('title'));
+          result.sandboxLinks.push({ start, end, url, ...(label ? { label } : {}), ...(caption ? { caption } : {}) });
+        }
+      }
       if (inner.type !== 'image' || source.slice(start, start + 2) !== '![') continue;
       if (label) images.add(label);
       const caption = [markdown.renderer.renderInlineAsText(inner.children ?? [], markdown.options, {}),
@@ -242,6 +281,9 @@ export function markdownSource(source: string): {
     for (const span of definitions.get(label) ?? []) {
       result.imageDefinitions.push({ ...span, ...(sharedUrl ? { sharedUrl } : {}) });
     }
+  }
+  for (const [label, spans] of definitions) {
+    if (sandboxUrl.test(env.references?.[label]?.href ?? '')) result.sandboxDefinitions.push(...spans);
   }
   return result;
 }
@@ -283,7 +325,11 @@ function inlineText(tokens: Token[], localFiles?: ArchiveFiles): string {
         const link = links.pop();
         if (link) {
           const file = localFiles?.get(link.href);
-          if (file?.presentation === 'link') result = result.slice(0, link.start) + '[File: ' + file.path + ']';
+          if (file?.presentation === 'link') {
+            const label = result.slice(link.start);
+            result = result.slice(0, link.start) + (file.path.startsWith('files/created/') && label !== file.path.split('/').at(-1)
+              ? label + ' ' : '') + '[File: ' + file.path + ']';
+          }
           else {
             if (result.slice(link.start) !== link.href) result += ' (' + link.href + ')';
             if (link.title) result += ' "' + link.title + '"';
@@ -373,15 +419,23 @@ export function plainText(source: string, localFiles?: ArchiveFiles): string {
 
 function safeMarkdown(source: string, localFiles: ArchiveFiles, preserveLiteral: boolean): string {
   const automaticAsset = /<(?:img|image|source|input|video|audio|object|embed|iframe|link)\b[^<>]*>/gi;
-  if (!source.includes('![') && !automaticAsset.test(source)) return source;
-  const { code, images } = markdownSource(source);
+  if (!source.includes('![') && !/sandbox:/i.test(source) && !automaticAsset.test(source)) return source;
+  const { code, images, sandboxLinks, sandboxDefinitions } = markdownSource(source);
   const original = source;
-  for (const image of images.toReversed()) {
-    if (localFiles.get(image.url)?.presentation !== 'image') {
-      const replacement = preserveLiteral ? '\\' + source.slice(image.start, image.end)
-        : '[Image unavailable]' + (image.caption ? ' (' + markdownLiteral(image.caption) + ')' : '');
-      source = source.slice(0, image.start) + replacement + source.slice(image.end);
-    }
+  const edits = images.filter(image => localFiles.get(image.url)?.presentation !== 'image').map(image => ({
+    start: image.start, end: image.end,
+    value: preserveLiteral ? '\\' + source.slice(image.start, image.end)
+      : '[Image unavailable]' + (image.caption ? ' (' + markdownLiteral(image.caption) + ')' : ''),
+  }));
+  const definitionStarts = sandboxDefinitions.flatMap(({ start, end }) => {
+    const bracket = source.indexOf('[', start);
+    return bracket >= start && bracket < end ? [bracket] : [];
+  });
+  for (const start of [...definitionStarts, ...sandboxLinks.map(link => link.start)]) {
+    edits.push({ start, end: start, value: '\\' });
+  }
+  for (const { start, end, value } of edits.sort((left, right) => right.start - left.start)) {
+    source = source.slice(0, start) + value + source.slice(end);
   }
   automaticAsset.lastIndex = 0;
   // Recompute literal offsets only if the neutralization above moved any tags.
@@ -486,7 +540,7 @@ export async function formatDocument(
   const chunks: string[] = [];
   let index = 0;
   if (format === 'json') {
-    chunks.push('{\n  "schemaVersion": 2,\n  "title": ' + JSON.stringify(conversation.title) + ',\n  "exchanges": [\n');
+    chunks.push('{\n  "schemaVersion": 3,\n  "title": ' + JSON.stringify(conversation.title) + ',\n  "exchanges": [\n');
     for (const exchange of conversation.exchanges) {
       if (index % 64 === 0) await yieldToBrowser(signal);
       if (index++) chunks.push(',\n');

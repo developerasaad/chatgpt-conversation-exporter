@@ -7,7 +7,8 @@ import { normalize, select } from '../src/conversation/extraction.ts';
 import { exportConversation } from '../src/export/pipeline.ts';
 import { defaults, pause } from '../src/shared/model.ts';
 import {
-  assetId, chat, deferred, json, legacy, page, png, record, root, session, signal, simulated, status,
+  assetId, chat, deferred, estuary, json, legacy, page, png, record, root,
+  sandboxMetadata, sandboxRoute, session, signal, simulated, status,
 } from './fixtures.mjs';
 
 function acquisition(route, fields = {}) {
@@ -299,7 +300,7 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
       return stream.response;
     },
   });
-  const result = source.nativeFile({ id: assetId, category: 'generated' }, () => {});
+  const result = source.nativeFile({ locator: { kind: 'native', id: assetId }, kind: 'image' }, () => {});
   const body = await opened.promise;
   await drainIO();
   for (const bytes of [png.subarray(0, 20), png.subarray(20, 40), png.subarray(40)]) {
@@ -320,7 +321,7 @@ test('authenticated image bytes renew the inactivity window while lookup keeps i
       return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     },
   });
-  const outcome = assert.rejects(lookup.source.nativeFile({ id: assetId, category: 'generated' }, () => {}), kind('timeout'));
+  const outcome = assert.rejects(lookup.source.nativeFile({ locator: { kind: 'native', id: assetId }, kind: 'image' }, () => {}), kind('timeout'));
   for (let attempt = 0; attempt < 3; attempt++) {
     t.mock.timers.tick(5);
     await drainIO();
@@ -438,4 +439,108 @@ test('a public image stream that fails after headers can still retry', async () 
   assert.deepEqual(updates.filter(update => update.delay), [
     { kind: 'publicImage', attempt: 1, delay: 2000, reason: 'network' },
   ]);
+});
+
+test('sandbox acquisition binds the signed delivery to the authorized output', async t => {
+  const locator = { kind: 'sandbox', messageId: 'assistant-message', path: '/mnt/data/Document.json' };
+  const bytes = Uint8Array.of(123, 125);
+  const attached = () => new Response(bytes, { headers: { 'Content-Type': 'application/json',
+    'Content-Disposition': 'attachment; filename="Document.json"' } });
+  const asset = url => 'https://chatgpt.com' + estuary + '?id=' + url + '&sig=fixture-only';
+  const cases = [
+    ['original JSON with disposition', () => sandboxMetadata(assetId), attached, true, true],
+    ['original HTML with verified size and MIME',
+      () => sandboxMetadata(assetId, { file_size_bytes: bytes.length, mime_type: 'text/html' }),
+      () => new Response(bytes, { headers: { 'Content-Type': 'text/html' } }), true, true],
+    ['zero bytes with authoritative metadata', () => sandboxMetadata(assetId, { file_size_bytes: 0 }),
+      () => new Response(null), true, true],
+    ['missing signature', () => sandboxMetadata(assetId, { download_url: 'https://chatgpt.com' + estuary + '?id=' + assetId }), attached],
+    ['duplicate signature', () => sandboxMetadata(assetId, { download_url: asset(assetId) + '&sig=other' }), attached],
+    ['foreign origin', () => sandboxMetadata(assetId, { download_url: 'https://example.com/download?sig=fixture' }), attached],
+    ['wrong first-party delivery path',
+      () => sandboxMetadata(assetId, { download_url: 'https://chatgpt.com/unrelated?id=' + assetId + '&sig=fixture' }), attached],
+    ['wrong associated ID', () => sandboxMetadata(assetId, { metadata: { file_id: 'file_notmatching' } }), attached],
+    ['invalid associated metadata', () => sandboxMetadata(assetId, { metadata: [] }), attached],
+    ['failed metadata with a URL', () => sandboxMetadata(assetId, { status: 'error' }), attached],
+    ['missing download metadata', () => json({ status: 'success' }), attached],
+    ['expired execution environment', () => Response.json({ detail: 'ace_pod_expired' }, { status: 404 }), attached],
+    ['missing library association', () => Response.json({ detail: 'Library file not found' }, { status: 404 }), attached],
+    ['oversized metadata', () => sandboxMetadata(assetId, { file_size_bytes: 64 * 1024 * 1024 + 1 }), attached],
+    ['unverified redirect', () => sandboxMetadata(assetId),
+      () => Response.redirect('https://example.com/other', 302), true],
+    ['login HTML', () => sandboxMetadata(assetId), () => new Response('<html>Sign in</html>',
+      { headers: { 'Content-Type': 'text/html' } }), true],
+    ['API JSON', () => sandboxMetadata(assetId), () => json({ detail: 'File not found' }), true],
+    ['API text', () => sandboxMetadata(assetId), () => new Response('File not found'), true],
+    ['partial content', () => sandboxMetadata(assetId), () => new Response(bytes,
+      { status: 206, headers: { 'Content-Range': 'bytes 0-1/3', 'Content-Disposition': 'attachment' } }), true],
+    ['truncated file', () => sandboxMetadata(assetId, { file_size_bytes: bytes.length + 1 }), attached, true],
+    ['unverified empty response', () => sandboxMetadata(assetId), () => new Response(null), true],
+  ];
+  for (const [name, metadata, deliver, requestsBytes = false, saved = false] of cases) {
+    await t.test(name, async () => {
+      const { source, calls } = acquisition((url, request) => {
+        if (url.pathname === root) return json(page([record('u', 'user', 'Write a document')]));
+        if (url.pathname === sandboxRoute) {
+          assert.deepEqual([...url.searchParams], [['message_id', locator.messageId], ['sandbox_path', locator.path]]);
+          assert.equal(request.referrerPolicy, 'no-referrer');
+          return metadata();
+        }
+        assert.equal(url.pathname, estuary);
+        assert.equal(request.headers.get('Accept'), '*/*');
+        return deliver();
+      });
+      await source.load();
+      const result = source.sandboxFile(locator, () => {});
+      if (saved) {
+        const file = await result;
+        assert.equal(file.name, 'Document.json');
+        assert.deepEqual(new Uint8Array(await file.blob.arrayBuffer()), name.startsWith('zero') ? new Uint8Array() : bytes);
+      } else await assert.rejects(result, error =>
+        ['unavailable', 'denied', 'inaccessible', 'oversized'].includes(error.code));
+      assert.deepEqual(calls.slice(2).map(value => value.split('?')[0]), [sandboxRoute, ...(requestsBytes ? [estuary] : [])]);
+    });
+  }
+
+  const { source, calls } = acquisition(() => assert.fail('Invalid locators never reach the network'));
+  for (const path of ['/mnt/data/../secret', '/mnt/data/%2Fother', '/mnt/data/a\\b', '/tmp/out.txt']) {
+    await assert.rejects(source.sandboxFile({ ...locator, path }, () => {}), kind('unavailable'));
+  }
+  await assert.rejects(source.sandboxFile({ ...locator, messageId: 'wrong&path=' }, () => {}), kind('unavailable'));
+  assert.equal(calls.length, 0);
+});
+
+test('cancellation propagates through both sandbox metadata and body reads', async t => {
+  for (const waiting of ['metadata', 'body']) {
+    await t.test(waiting, async () => {
+      const controller = new AbortController();
+      const entered = deferred();
+      const { source, calls } = acquisition((url, options) => {
+        if (url.pathname === root) return json(page([record('u', 'user', 'Create a file')]));
+        if (url.pathname === sandboxRoute && waiting === 'metadata') {
+          return new Promise((_, reject) => {
+            options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+            entered.resolve();
+          });
+        }
+        if (url.pathname === sandboxRoute) return sandboxMetadata(assetId);
+        assert.equal(url.pathname, estuary);
+        const stream = new ReadableStream({
+          start(body) {
+            options.signal.addEventListener('abort', () => body.error(options.signal.reason), { once: true });
+            body.enqueue(Uint8Array.of(5));
+          },
+        });
+        return new Response(stream);
+      }, { signal: controller.signal });
+      await source.load();
+      const promise = source.sandboxFile({ kind: 'sandbox', messageId: 'assistant', path: '/mnt/data/file.zip' },
+        size => { if (size) entered.resolve(); });
+      await entered.promise;
+      controller.abort();
+      await assert.rejects(promise, { name: 'AbortError' });
+      assert.deepEqual(calls.slice(2).map(value => value.split('?')[0]),
+        [sandboxRoute, ...(waiting === 'body' ? [estuary] : [])]);
+    });
+  }
 });

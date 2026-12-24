@@ -7,6 +7,8 @@ export const url = 'https://chatgpt.com/c/test-conversation';
 export const chat = { id: 'test-conversation', url };
 export const root = '/backend-api/conversations/test-conversation';
 export const legacy = '/backend-api/conversation/test-conversation';
+export const sandboxRoute = legacy + '/interpreter/download';
+export const estuary = '/backend-api/estuary/content';
 export const session = '/api/auth/session';
 export const assetId = 'file_example01';
 export const secondAssetId = 'file_example02';
@@ -42,6 +44,16 @@ export function page(messages, previous = false, cursor = null, fields = {}) {
 
 export function json(value) {
   return Response.json(value);
+}
+
+// Publicly reported sandbox success shape from yeyulingfeng.com/a/466927.html.
+// The URL identity and signature are placeholders. Test overrides exercise
+// optional metadata and validation; they are not captures of a live session.
+export function sandboxMetadata(id, fields = {}) {
+  return json({
+    status: 'success', download_url: 'https://chatgpt.com' + estuary + '?id=' + id + '&sig=fixture-only',
+    file_name: null, metadata: null, mime_type: null, file_size_bytes: null, ...fields,
+  });
 }
 
 export function status(code, headers) {

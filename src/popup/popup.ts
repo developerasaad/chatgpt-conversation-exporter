@@ -41,9 +41,9 @@ const form = get('configuration', HTMLFormElement);
 const range = get('range', HTMLSelectElement);
 const custom = get('custom', HTMLInputElement);
 const attachments = get('attachments', HTMLInputElement);
-const generated = get('generated', HTMLInputElement);
+const created = get('created', HTMLInputElement);
 const web = get('web', HTMLInputElement);
-const fileControls = { attachments, generated, web };
+const fileControls = { attachments, created, web };
 const content = get('state-content', HTMLDivElement);
 const loading = get('loading', HTMLParagraphElement);
 const action = get('action', HTMLButtonElement);
@@ -85,7 +85,7 @@ function setActionBusy(busy: boolean): void {
 }
 
 function selectedFiles(): FileSelection {
-  return { attachments: attachments.checked, generated: generated.checked, web: web.checked };
+  return { attachments: attachments.checked, created: created.checked, web: web.checked };
 }
 
 function collect(): Options | undefined {

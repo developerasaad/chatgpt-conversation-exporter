@@ -27,7 +27,7 @@ export async function packageFile(
   for (const file of files) {
     const key = archiveKey(file.path);
     if (!archivePath(file.path, file.category) || entries.has(key) ||
-        file.blob.size === 0 && (file.category !== 'attachments' || file.presentation !== 'link')) throw new ExportError('file');
+        file.blob.size === 0 && (file.category === 'web' || file.presentation !== 'link')) throw new ExportError('file');
     if (file.blob.size > individualFileLimit) throw new ExportError('size');
     entries.add(key);
   }

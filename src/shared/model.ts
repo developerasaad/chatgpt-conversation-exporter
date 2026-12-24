@@ -6,7 +6,7 @@ export const ranges = ['all', '10', '20', '50', 'custom'] as const;
 
 export type Format = typeof formats[number];
 export type Range = { kind: 'all' | '10' | '20' | '50' } | { kind: 'custom'; count: string };
-export const fileCategories = ['attachments', 'generated', 'web'] as const;
+export const fileCategories = ['attachments', 'created', 'web'] as const;
 export type FileCategory = typeof fileCategories[number];
 export type FileSelection = Record<FileCategory, boolean>;
 
@@ -17,7 +17,7 @@ export interface Options {
 }
 
 export const defaults: Options = {
-  format: 'txt', range: { kind: 'all' }, files: { attachments: false, generated: false, web: false },
+  format: 'txt', range: { kind: 'all' }, files: { attachments: false, created: false, web: false },
 };
 
 export function object(value: unknown): Record<string, unknown> | undefined {
@@ -40,9 +40,11 @@ export function customCount(value: unknown): number | undefined {
 }
 
 function fileSelection(value: unknown): FileSelection | undefined {
-  const { attachments, generated, web } = object(value) ?? {};
-  if (typeof attachments !== 'boolean' || typeof generated !== 'boolean' || typeof web !== 'boolean') return;
-  return { attachments, generated, web };
+  const data = object(value);
+  if (!data || Object.hasOwn(data, 'generated')) return;
+  const { attachments, created, web } = data;
+  if (typeof attachments !== 'boolean' || typeof created !== 'boolean' || typeof web !== 'boolean') return;
+  return { attachments, created, web };
 }
 
 export function optionsFrom(value: unknown): Options | undefined {
@@ -59,12 +61,21 @@ export function optionsFrom(value: unknown): Options | undefined {
 
 export function preferencesFrom(value: unknown): Options | undefined {
   const data = object(value);
+  const saved = object(data?.files);
   const legacy = data?.images;
   const old = object(legacy);
-  const files = data && Object.hasOwn(data, 'files') ? fileSelection(data.files) :
-    typeof legacy === 'boolean' ? { attachments: false, generated: legacy, web: legacy } :
-    typeof old?.uploaded === 'boolean' && typeof old.generated === 'boolean' && typeof old.referenced === 'boolean'
-      ? { attachments: false, generated: old.generated, web: old.referenced } : undefined;
+  let files = fileSelection(saved);
+  if (!files && data && Object.hasOwn(data, 'files')) {
+    if (saved && !Object.hasOwn(saved, 'created') && typeof saved.generated === 'boolean' &&
+        typeof saved.attachments === 'boolean' && typeof saved.web === 'boolean') {
+      files = { attachments: saved.attachments, created: false, web: saved.web };
+    }
+  } else if (!files) {
+    if (typeof legacy === 'boolean') files = { ...defaults.files, web: legacy };
+    else if (typeof old?.uploaded === 'boolean' && typeof old.generated === 'boolean' && typeof old.referenced === 'boolean') {
+      files = { ...defaults.files, web: old.referenced };
+    }
+  }
   return optionsFrom({ format: data?.format, range: data?.range, files: files ?? defaults.files });
 }
 
@@ -111,14 +122,19 @@ export interface CollectedFile {
   presentation: FileReference['presentation'];
 }
 export type Part = TextPart | Marker | FileReference;
+export type FileLocator =
+  | { kind: 'native'; id: string }
+  | { kind: 'sandbox'; messageId: string; path: string }
+  | { kind: 'web'; url: string };
 export interface FileCandidate extends PartPlacement {
   type: 'candidate';
   category: FileCategory;
-  id?: string;
+  kind: 'download' | 'image';
+  locator?: FileLocator;
   name?: string;
+  label?: string;
   mediaType?: string;
   size?: number;
-  url?: string;
   rendition?: string;
   preview?: string;
   boundary?: true;

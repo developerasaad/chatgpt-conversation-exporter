@@ -5,7 +5,7 @@ import {
   type ErrorCode, type Options,
 } from '../shared/model.ts';
 import {
-  active, boundSource, display, fileFrom, jobId, progressFrom, sameSource, storedJob,
+  active, boundSource, display, fileFrom, jobId, jobSchema, progressFrom, sameSource, storedJob,
   type BoundSource, type Job, type JobState,
 } from '../shared/protocol.ts';
 
@@ -95,7 +95,7 @@ export function createCoordinator(platform: CoordinatorPlatform) {
 
   async function finish(state: JobState, job: Job): Promise<void> {
     const { id, source, file } = job;
-    await save({ schema: 2, id, source, state, ...(file ? { file } : {}) });
+    await save({ schema: jobSchema, id, source, state, ...(file ? { file } : {}) });
     if (cancelIntent === id) cancelIntent = undefined;
     if (invalidSource === id) invalidSource = undefined;
     await platform.closeFile().catch(() => {});
@@ -159,7 +159,7 @@ export function createCoordinator(platform: CoordinatorPlatform) {
       return rejected('unsupported');
     }
     const job: Job = {
-      schema: 2, id: platform.newId(), source: { tabId: data.tabId, url: chat.url }, state: { stage: 'validating' },
+      schema: jobSchema, id: platform.newId(), source: { tabId: data.tabId, url: chat.url }, state: { stage: 'validating' },
     };
     await save(job);
     try {

@@ -151,14 +151,14 @@ test('valid file preferences and the source start message use the same selection
     if (message.kind === 'start') assert.deepEqual(message.options, memory.preferences);
     return originalTell(binding, message);
   };
-  const files = { ...defaults.files, generated: true };
+  const files = { ...defaults.files, created: true };
   const started = create().start({ options: { ...defaults, files } });
   await entered.promise;
-  files.generated = false;
+  files.created = false;
   files.attachments = true;
   release.resolve();
   assert.deepEqual(await started, { ok: true });
-  assert.deepEqual(memory.preferences, { ...defaults, files: { ...defaults.files, generated: true } });
+  assert.deepEqual(memory.preferences, { ...defaults, files: { ...defaults.files, created: true } });
   assert.equal(memory.job.state.stage, 'validating');
 });
 
@@ -212,13 +212,18 @@ test('file progress must settle before formatting and the result must agree with
   assert.deepEqual(memory.job.file, zip);
 });
 
-test('a worker wake interrupts stale jobs with the older image protocol', async () => {
-  const { memory, create, platform } = setup();
-  memory.job = { id, source, state: { stage: 'images', done: 2, total: 5 } };
-  platform.tellSource = () => assert.fail('An obsolete source job should never be resumed');
-  assert.deepEqual((await create().status()).job.state, { stage: 'failed', error: 'interrupted' });
-  assert.deepEqual(memory.job.state, { stage: 'failed', error: 'interrupted' });
-  assert.equal(memory.downloaded.length, 0);
+test('a worker wake interrupts stale jobs with older file and image protocols', async () => {
+  for (const old of [
+    { schema: 2, state: { stage: 'files', done: 2, total: 5 } },
+    { state: { stage: 'images', done: 2, total: 5 } },
+  ]) {
+    const { memory, create, platform } = setup();
+    memory.job = { id, source, ...old };
+    platform.tellSource = () => assert.fail('An obsolete source job should never be resumed');
+    assert.deepEqual((await create().status()).job.state, { stage: 'failed', error: 'interrupted' });
+    assert.deepEqual(memory.job.state, { stage: 'failed', error: 'interrupted' });
+    assert.equal(memory.downloaded.length, 0);
+  }
 });
 
 test('offscreen host accepts the Blob only from the armed document and job, then releases it', () => {
@@ -465,7 +470,7 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     const cancellation = deferred();
     const requests = [];
     let onChange;
-    let stored = { schema: 2, id, source, state: { stage: 'files', done: 2, total: 5 } };
+    let stored = { schema: 3, id, source, state: { stage: 'files', done: 2, total: 5 } };
     dom.window.chrome = {
       storage: {
         local: { get: async () => ({ exportPreferences: {
@@ -516,7 +521,7 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     const shell = ['main', 'main > h1', '#state-content', 'footer', '#action', '#job-status', '#progress']
       .map(selector => [selector, dom.window.document.querySelector(selector)]);
     async function render(state, info) {
-      stored = { schema: 2, id, source, state, ...(info ? { file: info } : {}) };
+      stored = { schema: 3, id, source, state, ...(info ? { file: info } : {}) };
       onChange({ exportJob: {} });
       await wait();
       for (const [selector, node] of shell) assert.equal(dom.window.document.querySelector(selector), node);
@@ -614,7 +619,7 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     assert.equal(element('custom').hidden, false);
     assert.equal(action.textContent, 'Export conversation');
     assert.equal(element('attachments').checked, false);
-    assert.equal(element('generated').checked, true);
+    assert.equal(element('created').checked, false);
     assert.equal(element('web').checked, true);
     assert.match(element('file-hint').textContent, /ZIP/);
 
@@ -709,8 +714,9 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     }
 
     element('web').click();
-    element('generated').click();
     assert.match(element('file-hint').textContent, /TXT/);
+    element('created').click();
+    assert.match(element('file-hint').textContent, /ZIP/);
     element('attachments').click();
     element('web').click();
     assert.match(element('file-hint').textContent, /ZIP/);
@@ -719,7 +725,7 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     assert.deepEqual(JSON.parse(JSON.stringify(requests.at(-1))), {
       target: 'worker', kind: 'start', tabId: 5,
       options: { format: 'txt', range: { kind: 'custom', count: '7' },
-        files: { attachments: true, generated: false, web: true } },
+        files: { attachments: true, created: true, web: true } },
     });
   } finally {
     dom.window.close();

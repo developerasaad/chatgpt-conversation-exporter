@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "ChatGPT Conversation Exporter",
   "short_name": "Chat Exporter",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Export the active branch of a saved ChatGPT conversation.",
   "minimum_chrome_version": "148",
   "message_serialization": "structured_clone",

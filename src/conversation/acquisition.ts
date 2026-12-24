@@ -2,7 +2,7 @@
 // Licensed under the project's source-available license. See LICENSE.
 import {
   chatOrigin, ExportError, individualFileLimit, object, pause, text, whole, yieldToBrowser,
-  type Chat, type FileCandidate,
+  type Chat, type FileCandidate, type FileLocator,
 } from '../shared/model.ts';
 import type { RequestKind, RequestProgress } from '../shared/protocol.ts';
 
@@ -413,31 +413,53 @@ export function createAcquisition(context: Context) {
   }
 
   async function nativeFile(
-    candidate: Pick<FileCandidate, 'id' | 'category' | 'size' | 'mediaType'>,
+    candidate: Pick<FileCandidate, 'locator' | 'kind' | 'size' | 'mediaType'>,
     trackSize: (bytes: number) => void, requestSignal = signal,
   ): Promise<Blob> {
-    const { id, category, size, mediaType: declared } = candidate;
+    const { locator, kind, size, mediaType: declared } = candidate;
+    const id = locator?.kind === 'native' ? locator.id : undefined;
     if (!fileId(id)) throw new ExportError('unavailable');
     requestSignal.throwIfAborted();
     if (size !== undefined && size > individualFileLimit) throw new ExportError('oversized');
     const params = new URLSearchParams({ conversation_id: chat.id, inline: 'false' });
     const metadata = await get('/backend-api/files/download/' + encodeURIComponent(id) + '?' + params,
       'fileMetadata', requestSignal);
-    const location = typeof metadata.download_url === 'string' ? URL.parse(metadata.download_url) : null;
-    if (metadata.status !== 'success' || !location || location.origin !== chatOrigin ||
-        location.username || location.password || location.hash ||
-        location.pathname !== '/backend-api/estuary/content' ||
-        location.searchParams.getAll('id').length !== 1 || location.searchParams.get('id') !== id ||
-        location.searchParams.getAll('sig').length !== 1 || !location.searchParams.get('sig')?.trim()) {
-      throw new ExportError('unavailable');
-    }
+    const location = estuaryLocation(metadata, id);
     const deliveredSize = whole(metadata.file_size_bytes) ? metadata.file_size_bytes : undefined;
     if (deliveredSize !== undefined && deliveredSize > individualFileLimit) throw new ExportError('oversized');
     if (size !== undefined && deliveredSize !== undefined && size !== deliveredSize) throw new ExportError('unavailable');
     return authenticated(location.href, 'fileBytes', (response, onProgress) =>
       readBinary(response, onProgress, trackSize, {
-        attachment: category === 'attachments', expectedSize: deliveredSize ?? size, declared,
+        general: kind === 'download', expectedSize: deliveredSize ?? size, declared,
       }), requestSignal);
+  }
+
+  async function sandboxFile(
+    locator: Extract<FileLocator, { kind: 'sandbox' }>,
+    trackSize: (bytes: number) => void, requestSignal = signal,
+  ): Promise<{ blob: Blob; name: string }> {
+    const { path, messageId } = locator;
+    if (!validSandboxPath(path) || !/^[a-z0-9_-]{1,128}$/i.test(messageId)) throw new ExportError('unavailable');
+    const params = new URLSearchParams({ message_id: messageId, sandbox_path: path });
+    const metadata = await get(legacy + '/interpreter/download?' + params, 'fileMetadata', requestSignal);
+    const associated = object(metadata.metadata);
+    if (metadata.error != null || metadata.detail != null || metadata.metadata != null && !associated) {
+      throw new ExportError('unavailable');
+    }
+    const location = estuaryLocation(metadata, associated?.file_id);
+    const size = metadata.file_size_bytes;
+    if (size != null && !whole(size)) throw new ExportError('unavailable');
+    if (whole(size) && size > individualFileLimit) throw new ExportError('oversized');
+    return authenticated(location.href, 'fileBytes', async (response, onProgress) => {
+      const blob = await readBinary(response, onProgress, trackSize, {
+        general: true, expectedSize: whole(size) ? size : undefined, declared: mediaType(metadata.mime_type),
+      });
+      return {
+        blob,
+        name: text(metadata.file_name)?.trim() || dispositionFilename(response.headers.get('Content-Disposition')) ||
+          path.slice(path.lastIndexOf('/') + 1),
+      };
+    }, requestSignal);
   }
 
   function publicImage(value: string, trackSize: (bytes: number) => void, requestSignal = signal): Promise<Blob> {
@@ -448,11 +470,53 @@ export function createAcquisition(context: Context) {
       (response, onProgress) => readBinary(response, onProgress, trackSize), requestSignal);
   }
 
-  return { load, verify, nativeFile, publicImage, check };
+  return { load, verify, nativeFile, sandboxFile, publicImage, check };
 }
 
 export function fileId(value: unknown): value is string {
   return typeof value === 'string' && /^file(?:_|-)[a-zA-Z0-9]{8,128}$/.test(value);
+}
+
+function estuaryLocation(metadata: RecordData, expectedId: unknown): URL {
+  const url = typeof metadata.download_url === 'string' ? URL.parse(metadata.download_url) : null;
+  const id = url?.searchParams.get('id');
+  if (metadata.status !== 'success' || !url || url.origin !== chatOrigin ||
+      url.username || url.password || url.hash || url.pathname !== '/backend-api/estuary/content' ||
+      url.searchParams.getAll('id').length !== 1 || !id || !/^c?file[_-][a-zA-Z0-9]{8,128}$/.test(id) ||
+      (expectedId != null && id !== expectedId) ||
+      url.searchParams.getAll('sig').length !== 1 || !url.searchParams.get('sig')?.trim()) {
+    throw new ExportError('unavailable');
+  }
+  return url;
+}
+
+function validSandboxPath(path: string): boolean {
+  return path.startsWith('/mnt/data/') && !/[\\\p{Cc}\p{Cs}]|%2f|%5c/iu.test(path) &&
+    path.slice('/mnt/data/'.length).split('/').every(segment =>
+      Boolean(segment) && !/^(?:\.|%2e){1,2}$/i.test(segment));
+}
+
+export function sandboxPath(url: string): string | undefined {
+  // Accept the path form and an empty URI authority. Never discard a host.
+  const raw = /^sandbox:(?:\/\/)?(\/mnt\/data\/[^?#]+)$/i.exec(url)?.[1];
+  if (!raw) return;
+  try {
+    const path = decodeURIComponent(raw);
+    return validSandboxPath(path) ? path : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function dispositionFilename(value: string | null): string | undefined {
+  if (!value) return;
+  const encoded = /;\s*filename\*=utf-8'[^']*'([^;\s]+)/i.exec(value)?.[1];
+  if (encoded) {
+    try { return decodeURIComponent(encoded); }
+    catch { /* Fall back to the plain filename parameter when present. */ }
+  }
+  const plain = /;\s*filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s]+))/i.exec(value);
+  return plain?.[1]?.replace(/\\(["\\])/g, '$1') ?? plain?.[2];
 }
 
 export function publicImageUrl(value: unknown): URL | undefined {
@@ -478,7 +542,7 @@ function headerSize(value: string | null): number | undefined {
 
 async function readBinary(
   response: Response, onProgress: () => void, trackSize: (bytes: number) => void,
-  native?: { attachment: boolean; expectedSize: number | undefined; declared: string | undefined },
+  native?: { general: boolean; expectedSize: number | undefined; declared: string | undefined },
 ): Promise<Blob> {
   const type = mediaType(response.headers.get('Content-Type'));
   const encoding = response.headers.get('Content-Encoding')?.trim().toLowerCase();
@@ -489,11 +553,11 @@ async function readBinary(
   const specificType = type && type !== 'application/octet-stream' ? type : undefined;
   const declared = native?.declared;
   // An HTML/JSON/text response can also be an API error. Require corroborating
-  // attachment metadata or an explicit attachment response before saving it.
-  const ambiguous = native?.attachment && ambiguousType &&
+  // file metadata or an explicit attachment response before saving it.
+  const ambiguous = native?.general && ambiguousType &&
     (declared && declared !== 'application/octet-stream' && declared !== type ||
       !disposition && native.expectedSize === undefined);
-  const emptyAllowed = native?.attachment && (native.expectedSize === 0 || disposition && length === 0);
+  const emptyAllowed = native?.general && (native.expectedSize === 0 || disposition && length === 0);
 
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let complete = false;

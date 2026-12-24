@@ -36,10 +36,6 @@ export function createFileHost(
       }
     }
     if (!fromCoordinator(extensionId, sender)) return;
-    if (data.kind === 'release') {
-      release();
-      return { ok: true };
-    }
     if (data.kind === 'lookup') {
       return transfer && transfer.id === data.id ? { url: transfer.url } : { ok: false };
     }

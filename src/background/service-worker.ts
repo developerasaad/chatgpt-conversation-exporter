@@ -13,6 +13,11 @@ async function fileDocumentExists(): Promise<boolean> {
   return contexts.length > 0;
 }
 
+async function closeFile(): Promise<void> {
+  // Closing the owning document releases its Blob URL without a message round trip.
+  if (await fileDocumentExists()) await chrome.offscreen.closeDocument();
+}
+
 const platform: CoordinatorPlatform = {
   extensionId: chrome.runtime.id,
   popupUrl: chrome.runtime.getURL(popupPage),
@@ -31,13 +36,13 @@ const platform: CoordinatorPlatform = {
     target: 'source', ...message,
   }, { documentId: source.documentId }),
   async openFile(id, source, size) {
-    if (!await fileDocumentExists()) {
-      await chrome.offscreen.createDocument({
-        url: downloadPage,
-        reasons: [chrome.offscreen.Reason.BLOBS],
-        justification: 'Hold the completed export as a Blob until Chrome finishes its download.',
-      });
-    }
+    // A suspended worker can leave a document behind before persisting the handoff.
+    await closeFile();
+    await chrome.offscreen.createDocument({
+      url: downloadPage,
+      reasons: [chrome.offscreen.Reason.BLOBS],
+      justification: 'Hold the completed export as a Blob until Chrome finishes its download.',
+    });
     const response = object(await chrome.runtime.sendMessage({ target: 'file', kind: 'arm', id, source, size }));
     if (response?.ok !== true) throw new Error('File handoff unavailable');
   },
@@ -46,15 +51,7 @@ const platform: CoordinatorPlatform = {
     const response = object(await chrome.runtime.sendMessage({ target: 'file', kind: 'lookup', id }));
     return text(response?.url);
   },
-  async closeFile() {
-    if (await fileDocumentExists()) {
-      try {
-        await chrome.runtime.sendMessage({ target: 'file', kind: 'release' });
-      } finally {
-        await chrome.offscreen.closeDocument();
-      }
-    }
-  },
+  closeFile,
   download: (url, filename) => chrome.downloads.download({ url, filename, conflictAction: 'uniquify' }),
   async findDownload(query) {
     const items = await chrome.downloads.search(query);

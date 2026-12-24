@@ -6,11 +6,13 @@ import { test } from 'node:test';
 import { createCoordinator } from '../src/background/controller.ts';
 import { createFileHost } from '../src/offscreen/file-host.ts';
 import { defaults } from '../src/shared/model.ts';
+import { display, storedJob } from '../src/shared/protocol.ts';
 import { deferred, url } from './fixtures.mjs';
 
 const extensionId = 'test-extension';
 const popupUrl = 'chrome-extension://' + extensionId + '/popup/index.html';
 const objectUrl = 'blob:chrome-extension://' + extensionId + '/file-id';
+const nextObjectUrl = 'blob:chrome-extension://' + extensionId + '/next-file-id';
 const popupSender = { id: extensionId, url: popupUrl };
 const workerSender = { id: extensionId, url: 'chrome-extension://' + extensionId + '/background/service-worker.js' };
 const source = { tabId: 5, url, documentId: 'source-document' };
@@ -19,12 +21,15 @@ const sourceSender = {
   documentLifecycle: 'active',
 };
 const id = 'f3e809ce-7e21-46bf-bd05-f3f395bcfc6b';
+const nextId = 'e17f7e64-6e27-4f61-ac44-09fe7a3fddee';
+const nextUrl = 'https://chatgpt.com/c/other';
 const content = 'conversation bytes';
 const file = {
   size: content.length, name: 'Test conversation.txt', exchanges: 1, messages: 2, files: 0,
   warnings: { unsupported: 0, missing: 0, oversized: 0, placement: 0, rendition: 0, preview: 0 },
 };
 const freshBlob = () => new Blob([content], { type: 'text/plain' });
+const turn = () => new Promise(resolve => setImmediate(resolve));
 
 function setup() {
   const memory = {
@@ -35,7 +40,7 @@ function setup() {
   const offscreen = createFileHost(extensionId, blob => {
     assert.ok(blob instanceof Blob);
     memory.storedBlobs++;
-    return objectUrl;
+    return memory.storedBlobs === 1 ? objectUrl : nextObjectUrl;
   }, url => memory.revoked.push(url));
   const platform = {
     extensionId, popupUrl,
@@ -73,12 +78,13 @@ function setup() {
     },
     async closeFile() {
       memory.closed++;
-      offscreen.receive({ target: 'file', kind: 'release' }, workerSender);
+      offscreen.release();
     },
     async download(url, filename) {
       memory.downloaded.push({ url, filename });
-      memory.item = { id: 17, url, state: 'in_progress' };
-      return 17;
+      const id = 16 + memory.downloaded.length;
+      memory.item = { id, url, state: 'in_progress' };
+      return id;
     },
     async findDownload(query) {
       const item = memory.item;
@@ -112,7 +118,12 @@ function setup() {
       }, sourceSender), { ok: true });
     }
     const commit = () => send(sourceSender, 'commit', { id });
-    const status = () => send(popupSender, 'status');
+    async function status() {
+      const reply = await send(popupSender, 'status');
+      assert.deepEqual(reply, { ok: true });
+      const job = storedJob(memory.job);
+      return { ...reply, job: job ? display(job) : null };
+    }
     const cancel = () => send(popupSender, 'cancel', { id });
     return { coordinator, start, update, advance, prepare, commit, status, send, cancel };
   }
@@ -408,6 +419,14 @@ test('worker wake distinguishes a valid active source from an orphaned job', asy
   assert.equal(memory.downloaded.length, 0);
 });
 
+test('a cold navigation event interrupts the restored source job', async () => {
+  const { create } = setup();
+  await create().start();
+  const awake = create();
+  await awake.coordinator.sourceChanged(source.tabId);
+  assert.deepEqual((await awake.status()).job.state, { stage: 'failed', error: 'changed' });
+});
+
 test('navigation interrupts before handoff, while closing the source after handoff preserves the download', async t => {
   for (const committed of [false, true]) {
     await t.test(committed ? 'after handoff' : 'before handoff', async () => {
@@ -453,6 +472,134 @@ test('browser rejection and interruption fail the job and clean up resources', a
   }
 });
 
+test('terminal cleanup does not hold status or the next export in the coordinator queue', async t => {
+  for (const stage of ['completed', 'failed', 'cancelled']) {
+    await t.test(stage, async () => {
+      const { memory, platform, create, offscreen } = setup();
+      const first = create();
+      await first.start();
+      await first.advance();
+      await first.prepare();
+      if (stage === 'completed') {
+        await first.commit();
+        await first.status();
+        memory.item.state = 'complete';
+      }
+
+      const closing = deferred();
+      const entered = deferred();
+      const close = platform.closeFile;
+      platform.closeFile = async () => {
+        entered.resolve();
+        await closing.promise;
+        await close();
+      };
+      const settled = stage === 'completed' ? first.coordinator.downloadChanged(17)
+        : stage === 'failed' ? first.send(sourceSender, 'failed', { id, error: 'file' })
+          : first.cancel();
+      try {
+        await entered.promise;
+        assert.equal(memory.job.state.stage, stage);
+        assert.deepEqual(memory.revoked, []);
+        const next = first;
+        const startNext = { ...source, url: nextUrl };
+        const sender = { ...sourceSender, url: nextUrl };
+        const tell = platform.tellSource;
+        platform.tellSource = async (binding, message) => {
+          if (binding.url !== nextUrl) return tell(binding, message);
+          assert.deepEqual(binding, startNext);
+          assert.equal(message.id, nextId);
+          if (message.kind === 'probe') return { running: true };
+          assert.equal(message.kind, 'start');
+          return { ok: true };
+        };
+        platform.newId = () => nextId;
+        memory.tab = { url: nextUrl, active: true };
+
+        // A delayed notification from the old tab lifecycle can be queued behind start.
+        const status = next.status();
+        const starting = next.start();
+        const navigation = next.coordinator.sourceChanged(source.tabId);
+        assert.deepEqual(await Promise.race([status, turn()]), {
+          ok: true, job: {
+            id, state: stage === 'failed' ? { stage, error: 'file' } : { stage }, file,
+          },
+        });
+        assert.deepEqual(await Promise.race([starting, turn()]), { ok: true });
+        await navigation;
+        assert.equal(memory.job.id, nextId);
+        assert.deepEqual(memory.job.state, { stage: 'validating' });
+        assert.deepEqual(await next.start(), { ok: false, error: 'busy' });
+        await next.coordinator.downloadChanged(17, objectUrl);
+        assert.deepEqual(await next.send(sourceSender, 'failed', { id, error: 'file' }),
+          { ok: false, error: 'interrupted' });
+        for (const progress of [{ stage: 'retrieving', pages: 1, records: 2 }, { stage: 'processing' },
+          { stage: 'formatting' }]) {
+          assert.deepEqual(await next.send(sender, 'progress', { id: nextId, progress }), { ok: true });
+        }
+        const prepare = next.send(sender, 'prepare', { id: nextId, file });
+        assert.equal(await Promise.race([prepare, turn()]), undefined);
+        const duringCleanup = await Promise.race([next.status(), turn()]);
+        assert.equal(duringCleanup?.job.state.stage, 'formatting');
+        closing.resolve();
+        assert.deepEqual(await prepare, { ok: true });
+        assert.deepEqual(offscreen.receive({ target: 'file', kind: 'store', id: nextId, blob: freshBlob() }, sender),
+          { ok: true });
+        assert.deepEqual(await next.send(sender, 'commit', { id: nextId }), { ok: true });
+        await next.status();
+        if (stage === 'completed') {
+          await next.coordinator.downloadChanged(17, objectUrl);
+          assert.equal(memory.job.state.browserId, 18);
+        }
+        memory.item.state = 'complete';
+        await next.coordinator.downloadChanged(memory.item.id);
+        assert.equal((await next.status()).job.state.stage, 'completed');
+        assert.deepEqual(memory.revoked, [objectUrl, nextObjectUrl]);
+      } finally {
+        closing.resolve();
+        await settled;
+      }
+    });
+  }
+});
+
+test('the service worker closes a restored terminal job’s document without a messaging handshake', async t => {
+  const entered = deferred();
+  const closing = deferred();
+  const state = { schema: 3, id, source, state: { stage: 'completed' }, file };
+  const noopEvent = { addListener() {} };
+  let onMessage;
+  const messages = [];
+  globalThis.chrome = {
+    runtime: {
+      id: extensionId,
+      getURL: path => 'chrome-extension://' + extensionId + '/' + path,
+      ContextType: { OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT' },
+      async getContexts(filter) {
+        assert.deepEqual(filter, { contextTypes: ['OFFSCREEN_DOCUMENT'],
+          documentUrls: ['chrome-extension://' + extensionId + '/offscreen/index.html'] });
+        return [{}];
+      },
+      onMessage: { addListener(listener) { onMessage = listener; } },
+      sendMessage(message) { messages.push(message); return new Promise(() => {}); },
+    },
+    storage: { session: { get: async () => ({ exportJob: state }) } },
+    offscreen: { closeDocument() { entered.resolve(); return closing.promise; } },
+    tabs: { onRemoved: noopEvent, onReplaced: noopEvent, onUpdated: noopEvent },
+    downloads: { onCreated: noopEvent, onChanged: noopEvent, onErased: noopEvent },
+  };
+  t.after(() => {
+    closing.resolve();
+    delete globalThis.chrome;
+  });
+  await import('../src/background/service-worker.ts');
+  const response = deferred();
+  assert.equal(onMessage({ target: 'worker', kind: 'status' }, popupSender, response.resolve), true);
+  assert.equal(await Promise.race([entered.promise.then(() => true), turn()]), true);
+  assert.deepEqual(await Promise.race([response.promise, turn()]), { ok: true });
+  assert.deepEqual(messages, []);
+});
+
 test('popup restores a running job and renders final stages, outcomes and repeated updates in place', async () => {
   const { build } = await import('esbuild');
   const { readFile } = await import('node:fs/promises');
@@ -470,7 +617,10 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     const cancellation = deferred();
     const requests = [];
     let onChange;
+    let onTabUpdate;
     let stored = { schema: 3, id, source, state: { stage: 'files', done: 2, total: 5 } };
+    const initialSnapshot = deferred();
+    const notify = () => onChange({ exportJob: { newValue: stored } });
     dom.window.chrome = {
       storage: {
         local: { get: async () => ({ exportPreferences: {
@@ -478,17 +628,17 @@ test('popup restores a running job and renders final stages, outcomes and repeat
         } }) },
         session: {
           onChanged: { addListener(callback) { onChange = callback; } },
-          get: async () => ({ exportJob: stored }),
+          get: () => initialSnapshot.promise,
         },
       },
-      tabs: { query: async () => [{ id: 5, url }], onUpdated: { addListener() {} } },
+      tabs: { query: async () => [{ id: 5, url }], onUpdated: { addListener(callback) { onTabUpdate = callback; } } },
       runtime: { async sendMessage(message) {
         requests.push(message);
         if (message.kind === 'status') await initial.promise;
         if (message.kind === 'cancel') return cancellation.promise;
         if (message.kind === 'dismiss') {
           stored = undefined;
-          onChange({ exportJob: {} });
+          notify();
         }
         return { ok: true };
       } },
@@ -522,7 +672,7 @@ test('popup restores a running job and renders final stages, outcomes and repeat
       .map(selector => [selector, dom.window.document.querySelector(selector)]);
     async function render(state, info) {
       stored = { schema: 3, id, source, state, ...(info ? { file: info } : {}) };
-      onChange({ exportJob: {} });
+      notify();
       await wait();
       for (const [selector, node] of shell) assert.equal(dom.window.document.querySelector(selector), node);
       assert.equal(element('configuration').hidden, true);
@@ -531,16 +681,18 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     assert.equal(element('configuration').hidden, true);
     assert.equal(element('loading').hidden, false);
     assert.ok(copyPrompt.closest('[hidden]'));
-    initial.resolve();
+    notify();
+    initialSnapshot.resolve({ exportJob: { ...stored, state: { stage: 'validating' } } });
     await wait();
     assert.equal(element('configuration').hidden, true);
     assert.equal(element('loading').hidden, true);
     assert.equal(action.textContent, 'Cancel');
     assert.equal(element('progress').value, 2);
+    initial.resolve();
     action.focus();
 
     stored = { ...stored, state: { stage: 'files', done: 3, total: 5 } };
-    onChange({ exportJob: {} });
+    notify();
     await wait();
     assert.equal(element('progress').value, 3);
     assert.equal(dom.window.document.activeElement, action);
@@ -560,7 +712,7 @@ test('popup restores a running job and renders final stages, outcomes and repeat
       const state = progressFrom({ stage: 'files', done: 3, total: 5, request });
       assert.deepEqual(state.request, request);
       stored = { ...stored, state };
-      onChange({ exportJob: {} });
+      notify();
       await wait();
       assert.equal(dom.window.document.activeElement, action);
       return element('retry-detail').textContent;
@@ -727,6 +879,14 @@ test('popup restores a running job and renders final stages, outcomes and repeat
       options: { format: 'txt', range: { kind: 'custom', count: '7' },
         files: { attachments: true, created: true, web: true } },
     });
+    await render({ stage: 'completed' }, file);
+    onTabUpdate(5, { url: nextUrl }, { id: 5, url: nextUrl });
+    assert.equal(element('configuration').hidden, false);
+    assert.equal(action.textContent, 'Export conversation');
+    await render({ stage: 'retrieving', pages: 1, records: 2 });
+    assert.equal(action.textContent, 'Cancel');
+    onTabUpdate(5, { url }, { id: 5, url });
+    assert.equal(action.textContent, 'Cancel');
   } finally {
     dom.window.close();
   }

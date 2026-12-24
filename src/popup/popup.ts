@@ -5,7 +5,7 @@ import {
   type FileSelection, type Options,
 } from '../shared/model.ts';
 import {
-  active, display, jobKey, preferencesKey, storedJob, type DisplayJob, type FileInfo, type RequestProgress,
+  active, display, jobKey, preferencesKey, storedJob, type DisplayJob, type FileInfo, type Job, type RequestProgress,
 } from '../shared/protocol.ts';
 
 const restorationPrompt = `Recover the context of my previous conversation from the attached export so that we can continue working in this new session without unnecessarily repeating earlier discussions or losing important decisions.
@@ -329,47 +329,45 @@ action.addEventListener('click', () => {
   });
 });
 
-let storageRevision = 0;
-async function readJob(revision: number): Promise<void> {
-  const stored = storedJob((await chrome.storage.session.get(jobKey))[jobKey]);
-  if (revision === storageRevision) show(stored ? display(stored) : undefined);
+let stored: Job | undefined;
+let receivedJobChange = false;
+
+function showStoredJob(): void {
+  const current = stored;
+  show(current && (active(current.state) || current.source.url === savedChat(tab?.url)?.url)
+    ? display(current) : undefined);
 }
 
 chrome.storage.session.onChanged.addListener(changes => {
-  if (changes[jobKey]) {
-    const revision = ++storageRevision;
-    if (ready) void readJob(revision).catch(() => {
-      if (revision === storageRevision) setText(actionError, errors.interrupted);
-    });
-  }
+  const change = changes[jobKey];
+  if (!change) return;
+  receivedJobChange = true;
+  stored = storedJob(change.newValue);
+  if (ready) showStoredJob();
 });
 
 chrome.tabs.onUpdated.addListener((id, _change, current) => {
   if (id === tab?.id) {
     tab = current;
-    if (ready && !job) formState();
+    if (ready) showStoredJob();
   }
 });
 
 async function initialize(): Promise<void> {
-  const [tabs, saved, response] = await Promise.all([
+  // Wake the worker to reconcile jobs. Session storage carries the resulting state.
+  void send('status');
+  const [tabs, saved, session] = await Promise.all([
     chrome.tabs.query({ active: true, currentWindow: true }),
     chrome.storage.local.get(preferencesKey),
-    send('status'),
+    chrome.storage.session.get(jobKey),
   ]);
   tab = tabs[0];
   const options = preferencesFrom(saved[preferencesKey]);
   if (options) restorePreferences(options);
-  if (errorCode(response.error)) formFailure = errors[response.error];
-  for (;;) {
-    const revision = storageRevision;
-    const stored = storedJob((await chrome.storage.session.get(jobKey))[jobKey]);
-    if (revision !== storageRevision) continue;
-    ready = true;
-    loading.hidden = true;
-    show(stored ? display(stored) : undefined);
-    break;
-  }
+  if (!receivedJobChange) stored = storedJob(session[jobKey]);
+  ready = true;
+  loading.hidden = true;
+  showStoredJob();
 }
 
 void initialize().catch(() => setText(loading, errors.interrupted));

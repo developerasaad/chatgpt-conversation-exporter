@@ -5,7 +5,7 @@ import {
   type ErrorCode, type Options,
 } from '../shared/model.ts';
 import {
-  active, boundSource, display, fileFrom, jobId, jobSchema, progressFrom, sameSource, storedJob,
+  active, boundSource, fileFrom, jobId, jobSchema, progressFrom, sameSource, storedJob,
   type BoundSource, type Job, type JobState,
 } from '../shared/protocol.ts';
 
@@ -49,16 +49,19 @@ const rejected = (error: ErrorCode) => ({ ok: false as const, error });
 export function createCoordinator(platform: CoordinatorPlatform) {
   let current: Job | undefined;
   let initialized = false;
+  let restoredId: string | undefined;
   let queue: Promise<unknown> = Promise.resolve();
   let launch: string | undefined;
   let cancelIntent: string | undefined;
   let invalidSource: string | undefined;
+  let closingFile: Promise<void> | undefined;
 
   function enqueue<T>(run: () => Promise<T>): Promise<T> {
     const pending = queue.then(async () => {
       if (!initialized) {
         const stored = await platform.load();
         current = storedJob(stored);
+        restoredId = current?.id;
         if (stored !== undefined && (!current || current.state.stage === 'failed' && current.state.error === 'interrupted')) {
           await platform.save(current);
         }
@@ -74,6 +77,13 @@ export function createCoordinator(platform: CoordinatorPlatform) {
   async function save(job?: Job): Promise<void> {
     await platform.save(job);
     current = job;
+  }
+
+  function releaseFile(): void {
+    // Only the next file handoff needs to wait for the old document to close.
+    closingFile ??= platform.closeFile().catch(error => {
+      console.warn('Could not close the export download document.', error);
+    }).finally(() => { closingFile = undefined; });
   }
 
   async function probe(job: Job): Promise<ErrorCode | undefined> {
@@ -98,7 +108,7 @@ export function createCoordinator(platform: CoordinatorPlatform) {
     await save({ schema: jobSchema, id, source, state, ...(file ? { file } : {}) });
     if (cancelIntent === id) cancelIntent = undefined;
     if (invalidSource === id) invalidSource = undefined;
-    await platform.closeFile().catch(() => {});
+    releaseFile();
   }
 
   async function stopSource(job: Job, state: JobState): Promise<void> {
@@ -137,7 +147,7 @@ export function createCoordinator(platform: CoordinatorPlatform) {
   async function restore(): Promise<void> {
     const job = current;
     if (!job || !active(job.state)) {
-      await platform.closeFile().catch(() => {});
+      releaseFile();
     } else if (job.state.stage === 'downloading') {
       await reconcile(true);
       if (current?.state.stage === 'downloading' && current.state.cancelling) await cancelBrowser(current);
@@ -264,7 +274,7 @@ export function createCoordinator(platform: CoordinatorPlatform) {
       return enqueue(async () => {
         if (data.kind === 'status') {
           await reconcile();
-          return { ok: true, job: current ? display(current) : null };
+          return ok;
         }
         if (data.kind === 'start') return start(data);
         const job = current;
@@ -281,7 +291,7 @@ export function createCoordinator(platform: CoordinatorPlatform) {
       });
     }
     if (!sender.tab || !jobId(data.id)) return;
-    return enqueue(async () => {
+    const handleSourceMessage = () => enqueue(async () => {
       const job = current;
       const source = boundSource(job?.source);
       if (!job || job.id !== data.id || !source || !sameSource(source, sender) ||
@@ -326,19 +336,23 @@ export function createCoordinator(platform: CoordinatorPlatform) {
       }
       return rejected('options');
     });
+    return data.kind === 'prepare' && closingFile ? closingFile.then(handleSourceMessage) : handleSourceMessage();
   }
 
   function sourceChanged(tabId: number, url?: string): Promise<void> {
-    const job = current;
-    if (job?.source.tabId === tabId && active(job.state) &&
-        job.state.stage !== 'downloading' && (url === undefined || savedChat(url)?.url !== job.source.url)) {
-      invalidSource = job.id;
+    const observed = current;
+    const chatUrl = savedChat(url)?.url;
+    function affects(job?: Job): job is Job {
+      return job?.source.tabId === tabId && active(job.state) &&
+        job.state.stage !== 'downloading' && job.source.url !== chatUrl;
     }
+    if (affects(observed)) invalidSource = observed.id;
+    else if (observed || initialized) return Promise.resolve();
+
     return enqueue(async () => {
-      const job = current;
-      if (job?.source.tabId === tabId && active(job.state) && job.state.stage !== 'downloading' &&
-          (url === undefined || savedChat(url)?.url !== job.source.url)) {
-        await stopSource(job, { stage: 'failed', error: 'changed' });
+      // A cold event belongs to the restored job, even if a start was queued ahead of it.
+      if (affects(current) && current.id === (observed?.id ?? restoredId)) {
+        await stopSource(current, { stage: 'failed', error: 'changed' });
       }
     });
   }

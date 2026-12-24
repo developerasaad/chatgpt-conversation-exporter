@@ -42,7 +42,14 @@ Licensed under the project's source-available license. See LICENSE.
           </div>
         </div>
 
-        <label class="checkbox"><input id="images" type="checkbox">Include images</label>
+        <fieldset>
+          <legend>Include images</legend>
+          <div class="image-options">
+            <label class="checkbox"><input id="uploaded" type="checkbox">Uploaded</label>
+            <label class="checkbox"><input id="generated" type="checkbox">Generated</label>
+            <label class="checkbox"><input id="referenced" type="checkbox">Referenced</label>
+          </div>
+        </fieldset>
         <p id="form-error" class="error" role="status" hidden></p>
       </form>
 

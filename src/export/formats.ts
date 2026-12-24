@@ -403,7 +403,7 @@ function closeMarkdown(source: string): string {
 }
 
 function marker(part: Marker): string {
-  if (part.reason === 'omitted') return '[Image omitted — image export disabled]';
+  if (part.reason === 'omitted') return '[' + (part.description ?? 'Image omitted — image export disabled') + ']';
   if (part.reason === 'unavailable') return '[Image unavailable]';
   return '[' + (part.description ?? 'Unsupported message content') + ']';
 }

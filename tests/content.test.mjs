@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { normalize, select } from '../src/conversation/extraction.ts';
 import { formatDocument, plainText } from '../src/export/formats.ts';
-import { filename, optionsFrom, savedChat, safeFilename } from '../src/shared/model.ts';
+import { defaults, filename, optionsFrom, preferencesFrom, savedChat, safeFilename } from '../src/shared/model.ts';
 import { assetId, image, multimodal, record, secondAssetId, signal } from './fixtures.mjs';
 
 const load = records => normalize({ title: 'Example', chunks: [records] }, signal());
@@ -112,10 +112,12 @@ test('all ranges operate on counted exchanges after grouping', async () => {
 
 test('options, source URLs and filenames are validated at their boundaries', () => {
   for (const invalid of ['', ' ', '-1', '+1', '00', '1e2', '2.2', '0x2', ' 1', '9007199254740992', '١', 8]) {
-    assert.equal(optionsFrom({ format: 'txt', range: { kind: 'custom', count: invalid }, images: false }), undefined);
+    assert.equal(optionsFrom({ ...defaults, range: { kind: 'custom', count: invalid } }), undefined);
   }
-  const options = optionsFrom({ range: { kind: 'custom', count: '001' }, format: 'html', images: true, extra: 'ignored' });
-  assert.deepEqual(options, { range: { kind: 'custom', count: '1' }, format: 'html', images: true });
+  const images = { ...defaults.images, generated: true };
+  const options = optionsFrom({ range: { kind: 'custom', count: '001' }, format: 'html', images, extra: 'ignored' });
+  assert.deepEqual(options, { range: { kind: 'custom', count: '1' }, format: 'html', images });
+  assert.notEqual(options.images, images);
   assert.equal(optionsFrom({ ...options, images: 'true' }), undefined);
   assert.equal(optionsFrom({ ...options, format: 'pdf' }), undefined);
   assert.deepEqual(savedChat('https://chatgpt.com/g/valid-slug/c/conversation-id?example=discarded#reference'), {
@@ -134,6 +136,21 @@ test('options, source URLs and filenames are validated at their boundaries', () 
   assert.match(long, /-last-9007199254740991\.json$/);
   assert.doesNotMatch(long, /\ufffd/);
   assert.equal(safeFilename('a/b.txt'), false);
+});
+
+test('only saved preferences migrate legacy image toggles or recover invalid selections', () => {
+  const saved = { format: 'json', range: { kind: 'custom', count: '42' } };
+  const all = { uploaded: true, generated: true, referenced: true };
+  assert.deepEqual(defaults.images, { uploaded: false, generated: false, referenced: false });
+  assert.deepEqual(preferencesFrom({ ...saved, images: true }), { ...saved, images: all });
+  for (const invalid of [false, undefined, null, [], {}, 'true', { uploaded: true, generated: true },
+    { ...all, generated: 1 }, { ...all, referenced: 'false' }]) {
+    assert.equal(optionsFrom({ ...saved, images: invalid }), undefined);
+    assert.deepEqual(preferencesFrom({ ...saved, images: invalid }), { ...saved, images: defaults.images });
+  }
+  assert.equal(optionsFrom({ ...saved, images: true }), undefined);
+  const partial = { ...saved, images: { ...all, referenced: false } };
+  assert.deepEqual(preferencesFrom(partial), partial);
 });
 
 const prose = [
@@ -372,7 +389,7 @@ test('inline images retain list and table context, captions, and literal example
   }] } })];
   const normalized = await load(records);
   const requests = [];
-  const saved = await collectImages(normalized, true, () => assert.fail(), async url => {
+  const saved = await collectImages(normalized, { ...defaults.images, referenced: true }, () => assert.fail(), async url => {
     requests.push(url);
     return new Blob([png], { type: 'image/png' });
   }, () => {}, signal(), () => {});

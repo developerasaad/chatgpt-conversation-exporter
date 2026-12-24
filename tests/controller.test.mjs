@@ -135,6 +135,32 @@ test('one job across tabs, source and option validation, and preferences on vali
   assert.equal((await api.status()).job.state.stage, 'validating');
 });
 
+test('valid image preferences and the source start message use the same selection snapshot', async () => {
+  const { memory, platform, create } = setup();
+  const entered = deferred();
+  const release = deferred();
+  const originalTab = platform.tab;
+  platform.tab = async () => {
+    entered.resolve();
+    await release.promise;
+    return originalTab();
+  };
+  const originalTell = platform.tellSource;
+  platform.tellSource = async (binding, message) => {
+    if (message.kind === 'start') assert.deepEqual(message.options, memory.preferences);
+    return originalTell(binding, message);
+  };
+  const images = { ...defaults.images, generated: true };
+  const started = create().start({ options: { ...defaults, images } });
+  await entered.promise;
+  images.generated = false;
+  images.uploaded = true;
+  release.resolve();
+  assert.deepEqual(await started, { ok: true });
+  assert.deepEqual(memory.preferences, { ...defaults, images: { ...defaults.images, generated: true } });
+  assert.equal(memory.job.state.stage, 'validating');
+});
+
 test('worker ignores foreign senders and stale IDs, and validates stage transitions and payloads', async () => {
   const { memory, create } = setup();
   const api = create();
@@ -403,7 +429,7 @@ test('popup restores a running job before showing configuration and keeps the sa
     dom.window.chrome = {
       storage: {
         local: { get: async () => ({ exportPreferences: {
-          ...defaults, range: { kind: 'custom', count: '7' },
+          ...defaults, range: { kind: 'custom', count: '7' }, images: true,
         } }) },
         session: {
           onChanged: { addListener(callback) { onChange = callback; } },
@@ -412,7 +438,7 @@ test('popup restores a running job before showing configuration and keeps the sa
       },
       tabs: { query: async () => [{ id: 5, url }], onUpdated: { addListener() {} } },
       runtime: { async sendMessage(message) {
-        requests.push(message.kind);
+        requests.push(message);
         if (message.kind === 'status') await initial.promise;
         if (message.kind === 'dismiss') {
           stored = undefined;
@@ -468,11 +494,28 @@ test('popup restores a running job before showing configuration and keeps the sa
     assert.equal(action.textContent, 'Done');
     action.click();
     await wait();
-    assert.deepEqual(requests, ['status', 'dismiss']);
+    assert.deepEqual(requests.map(message => message.kind), ['status', 'dismiss']);
     assert.equal(element('configuration').hidden, false);
     assert.equal(element('custom').value, '7');
     assert.equal(element('custom').hidden, false);
     assert.equal(action.textContent, 'Export conversation');
+    assert.equal(element('uploaded').checked, true);
+    assert.equal(element('generated').checked, true);
+    assert.equal(element('referenced').checked, true);
+    assert.match(element('file-hint').textContent, /ZIP/);
+    element('referenced').click();
+    element('uploaded').click();
+    element('generated').click();
+    assert.match(element('file-hint').textContent, /TXT/);
+    element('referenced').click();
+    assert.match(element('file-hint').textContent, /ZIP/);
+    action.click();
+    await wait();
+    assert.deepEqual(JSON.parse(JSON.stringify(requests.at(-1))), {
+      target: 'worker', kind: 'start', tabId: 5,
+      options: { format: 'txt', range: { kind: 'custom', count: '7' },
+        images: { uploaded: false, generated: false, referenced: true } },
+    });
   } finally {
     dom.window.close();
   }

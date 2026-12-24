@@ -3,12 +3,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { unzipSync } from 'fflate';
+import { JSDOM } from 'jsdom';
 import { collectImages } from '../src/export/images.ts';
 import { exportConversation, packageFile } from '../src/export/pipeline.ts';
-import { defaults, fileLimit } from '../src/shared/model.ts';
+import { defaults, fileLimit, formats, imageCategories } from '../src/shared/model.ts';
 import {
   assetId, chat, deferred, gif, image, json, multimodal, page, png, record, root, secondAssetId,
-  signal, simulated, status,
+  session, signal, simulated, status,
 } from './fixtures.mjs';
 
 const firstAsset = '/backend-api/files/download/' + assetId;
@@ -18,7 +19,8 @@ const absent = 'file_absent123';
 const fixtureSigned = id => 'https://chatgpt.com' + estuary + '?id=' + id + '&sig=fixture-only';
 const fixtureMetadata = id => json({ status: 'success', download_url: fixtureSigned(id) });
 const imageResponse = (bytes, type) => new Response(bytes, { headers: { 'Content-Type': type } });
-const options = { ...defaults, format: 'md', images: true, range: { kind: 'custom', count: '1' } };
+const options = { ...defaults, format: 'md', images: { uploaded: true, generated: true, referenced: true },
+  range: { kind: 'custom', count: '1' } };
 
 function run(route, options, records) {
   const { fetch, calls } = simulated((url, options) => url.pathname === root
@@ -154,7 +156,8 @@ test('bounded image concurrency does not change first-appearance paths or duplic
       concurrent--;
     }
   };
-  const collecting = collectImages(conversation, true, fetchImage, () => assert.fail('No public fetch'), () => {}, signal(), () => {});
+  const collecting = collectImages(conversation, options.images, fetchImage, () => assert.fail('No public fetch'),
+    () => {}, signal(), () => {});
   assert.deepEqual(requested, [assetId, secondAssetId]);
   second.resolve(new Blob([gif], { type: 'image/gif' }));
   await thirdStarted.promise;
@@ -185,7 +188,8 @@ test('cancellation during retrieval of an image propagates to the active binary 
     });
   });
   const packaging = exportConversation({
-    chat, options, fetch, signal: controller.signal, readAccount: () => null,
+    chat, options: { ...options, images: { ...defaults.images, uploaded: true } },
+    fetch, signal: controller.signal, readAccount: () => null,
     checkSource() { controller.signal.throwIfAborted(); }, report() {},
   });
   await entered.promise;
@@ -217,7 +221,7 @@ test('archive limits, unsafe paths and in-progress cancellation fail without a p
 });
 
 const publicHost = 'https://images.example.com';
-function mixedExport(records, options, route) {
+function mixedExport(records, options, route, htmlWindow) {
   const native = simulated((url, request) => {
     if (url.pathname === root) return json(page(records));
     return route(url, request);
@@ -225,7 +229,7 @@ function mixedExport(records, options, route) {
   const requests = [];
   const stages = [];
   const promise = exportConversation({
-    chat, options, signal: signal(), readAccount: () => 'fixture-account', checkSource() {},
+    chat, options, htmlWindow, signal: signal(), readAccount: () => 'fixture-account', checkSource() {},
     wait: async () => {},
     async fetch(url, request) {
       requests.push(url.href);
@@ -243,6 +247,156 @@ function mixedExport(records, options, route) {
   });
   return { promise, requests, stages };
 }
+
+test('all eight selections fetch and package only visible images of the chosen categories and range', async t => {
+  const records = [
+    record('old', 'user', multimodal(image('file_outside123'))),
+    record('u', 'user', multimodal('before upload', image(assetId), 'after upload')),
+    record('generated-result', 'tool',
+      multimodal({ ...image(secondAssetId), metadata: { generation: { gen_id: 'fixture' } } }), {
+        status: 'finished_successfully', channel: 'commentary', metadata: { image_gen_title: 'Image created' },
+      }),
+    record('a', 'assistant', 'Before ![Caption](' + publicHost + '/reference.gif) after.'),
+  ];
+  for (let mask = 0; mask < 8; mask++) {
+    const [uploaded, generated, referenced] = imageCategories.map((_, index) => Boolean(mask & (1 << index)));
+    const images = { uploaded, generated, referenced };
+    await t.test(imageCategories.filter(category => images[category]).join(', ') || 'none selected', async () => {
+      const { promise, requests, stages } = mixedExport(records, { ...options, images, format: 'json' }, url => {
+        if (url.pathname === firstAsset) return fixtureMetadata(assetId);
+        if (url.pathname === secondAsset) return fixtureMetadata(secondAssetId);
+        if (url.pathname === estuary) return imageResponse(png, 'image/png');
+        if (url.pathname === '/reference.gif') return imageResponse(gif, 'image/gif');
+        assert.fail('Unexpected image request');
+      });
+      const { info, blob } = await promise;
+      const selected = [uploaded, generated, referenced].filter(Boolean).length;
+      const name = 'ChatGPT-last-1.json';
+      assert.equal(info.images, selected);
+      assert.deepEqual(info.warnings, { unsupported: 0, missing: 0, placement: 0, preview: 0 });
+      assert.equal(info.name, selected ? 'ChatGPT-last-1.zip' : name);
+      assert.doesNotMatch(requests.join('\n'), /file_outside123/);
+      const assetRequests = requests.map(url => new URL(url)).filter(url => ![root, session].includes(url.pathname));
+      assert.deepEqual(assetRequests.map(url => url.pathname).sort(), [
+        ...(uploaded ? [firstAsset, estuary] : []), ...(generated ? [secondAsset, estuary] : []),
+        ...(referenced ? ['/reference.gif'] : []),
+      ].sort());
+      assert.deepEqual(assetRequests.filter(url => url.pathname === estuary).map(url => url.searchParams.get('id')).sort(),
+        [...(uploaded ? [assetId] : []), ...(generated ? [secondAssetId] : [])].sort());
+      assert.deepEqual(stages.filter(stage => stage.stage === 'images').map(({ done, total }) => [done, total]),
+        selected ? Array.from({ length: selected + 1 }, (_, done) => [done, selected]) : []);
+      const archive = selected ? unzipSync(new Uint8Array(await blob.arrayBuffer())) : undefined;
+      const { exchanges: [{ user, assistants }] } = JSON.parse(archive ? new TextDecoder().decode(archive[name]) : await blob.text());
+      assert.equal(user.parts[0].text, 'before upload');
+      assert.equal(user.parts.at(-1).text, 'after upload');
+      const parts = [...user.parts, ...assistants.flatMap(message => message.parts)];
+      const imageParts = parts.filter(part => ['image', 'marker'].includes(part.type));
+      assert.equal(imageParts.length, 3);
+      let saved = 0;
+      for (const [index, category] of imageCategories.entries()) {
+        const part = imageParts[index];
+        if (images[category]) {
+          const path = 'images/image-00' + ++saved + (category === 'referenced' ? '.gif' : '.png');
+          assert.deepEqual(part, { type: 'image', path });
+          assert.deepEqual(archive[path], category === 'referenced' ? gif : png);
+        } else {
+          assert.deepEqual(part, { type: 'marker', reason: 'omitted',
+            ...(selected ? { description: 'Image omitted — image category not selected' } : {}) });
+        }
+      }
+      assert.ok(parts.some(part => part.text?.includes('Caption')));
+      assert.ok(parts.some(part => part.text?.includes(' after.')));
+      if (archive) assert.equal(Object.keys(archive).length, selected + 1);
+    });
+  }
+});
+
+test('enabled categories without candidates skip collection and preserve omission anchors in every format', async () => {
+  const { window } = new JSDOM('');
+  try {
+    for (const format of formats) {
+      const { promise, requests, stages } = mixedExport([
+        record('u', 'user', 'Question'),
+        record('a', 'assistant', '- Before ![Oak](' + publicHost + '/oak.png) after.'),
+      ], { ...options, format, images: { ...defaults.images, uploaded: true } },
+      () => assert.fail('Unselected reference requested'), window);
+      const { info, blob } = await promise;
+      assert.equal(info.name, 'ChatGPT-last-1.' + format);
+      assert.equal(info.warnings.missing, 0);
+      assert.equal(stages.some(stage => stage.stage === 'images'), false);
+      assert.ok(requests.every(url => [root, session].includes(new URL(url).pathname)));
+      let content = await blob.text();
+      if (format === 'json') {
+        content = JSON.parse(content).exchanges[0].assistants[0].parts
+          .map(part => part.text ?? '[' + part.description + ']').join('');
+      } else if (format === 'html') {
+        content = new window.DOMParser().parseFromString(content, 'text/html').querySelector('li').textContent;
+      }
+      assert.match(content, /Before .*Image omitted — image category not selected.*Oak.*after\./);
+      assert.match(content, /https:\/\/images\.example\.com\/oak\.png/);
+      assert.doesNotMatch(content, /images\/image-/);
+    }
+  } finally {
+    window.close();
+  }
+});
+
+test('shared file identities never borrow unchecked fallbacks or render unchecked occurrences as saved', async () => {
+  const conversation = { title: 'Examples', exchanges: [{
+    user: { role: 'user', parts: [
+      { type: 'asset', category: 'uploaded', id: assetId },
+      { type: 'asset', category: 'uploaded', caption: 'Missing locator' },
+    ] },
+    assistants: [{ role: 'assistant', parts: [
+      { type: 'asset', category: 'generated', id: assetId, boundary: true,
+        rendition: publicHost + '/rendition.png', preview: publicHost + '/preview.png', caption: 'Generated duplicate' },
+      { type: 'marker', reason: 'unsupported' },
+    ] }],
+  }] };
+  for (const [generated, success] of [[false, true], [false, false], [true, false]]) {
+    const requests = [];
+    const progress = [];
+    const result = await collectImages(conversation, { generated, uploaded: true, referenced: false }, async id => {
+      requests.push(id);
+      if (!success) throw new TypeError('Unavailable');
+      return new Blob([png], { type: 'image/png' });
+    }, async url => {
+      requests.push(url);
+      return new Blob([gif], { type: 'image/gif' });
+    }, () => {}, signal(), (done, total) => progress.push([done, total]));
+    assert.deepEqual(requests, [assetId, ...(generated ? [publicHost + '/rendition.png'] : [])]);
+    assert.deepEqual(progress, [[1, 2], [2, 2]]);
+    assert.equal(result.files.length, Number(success || generated));
+    assert.deepEqual(result.warnings, {
+      unsupported: 1, missing: !success && !generated ? 2 : 1, placement: Number(generated), preview: Number(generated),
+    });
+    const { user, assistants: [assistant] } = result.conversation.exchanges[0];
+    assert.equal(user.parts[0].type, (success || generated) ? 'image' : 'marker');
+    assert.equal(user.parts[2].text, ' (Missing locator)');
+    assert.deepEqual(assistant.parts[0], generated ? user.parts[0]
+      : { type: 'marker', reason: 'omitted', description: 'Image omitted — image category not selected' });
+    assert.equal(assistant.parts[1].text, ' (Generated duplicate)');
+  }
+});
+
+test('a retry for a selected image leaves progress totals unchanged', async () => {
+  const { promise, requests, stages } = mixedExport([
+    record('u', 'user', multimodal(image(assetId))),
+    record('a', 'assistant', '![Image](' + publicHost + '/retry.gif)'),
+  ], { ...options, images: { ...defaults.images, referenced: true } }, url => {
+    if (url.pathname !== '/retry.gif') assert.fail('Unselected image requested');
+    return requests.filter(request => request === url.href).length === 1 ? status(503) : imageResponse(gif, 'image/gif');
+  });
+  const { info } = await promise;
+  assert.equal(info.images, 1);
+  assert.equal(info.warnings.missing, 0);
+  assert.equal(requests.filter(url => url.endsWith('/retry.gif')).length, 2);
+  assert.ok(requests.every(url => !url.includes(assetId)));
+  const progress = stages.filter(stage => stage.stage === 'images');
+  assert.ok(progress.some(({ request }) => request?.status === 503));
+  assert.deepEqual(progress.map(({ done, total }) => [done, total]),
+    [[0, 1], ...progress.slice(1, -1).map(() => [0, 1]), [1, 1]]);
+});
 
 test('selected uploads, generated results and anchored galleries share one collector and archive', async () => {
   const marker = '\uE200image_group\uE202turn0image0\uE201';
@@ -322,13 +476,13 @@ test('public redirects, local destinations and blocked responses stay unavailabl
   assert.equal(requests.filter(url => url.startsWith(publicHost)).length, 2);
   assert.doesNotMatch(requests.join('\n'), /sensitive|server\.local|insecure\.png/);
 
-  const disabled = mixedExport(records, { ...options, images: false }, () => assert.fail('Images disabled'));
+  const disabled = mixedExport(records, { ...options, images: defaults.images }, () => assert.fail('Images disabled'));
   const disabledResult = await disabled.promise;
   assert.equal((await disabledResult.blob.text()).match(/\[Image omitted — image export disabled\]/g)?.length, 7);
   assert.equal(disabled.stages.some(stage => stage.stage === 'images'), false);
 });
 
-test('image placement warning describes unavailable and omitted boundary references accurately', async () => {
+test('image placement warning counts only selected boundary references', async () => {
   const records = [
     record('u', 'user', 'Question'),
     record('a', 'assistant', 'Visible answer', { metadata: { content_references: [
@@ -336,9 +490,9 @@ test('image placement warning describes unavailable and omitted boundary referen
       { type: 'image_group', prompt_text: 'a search query alone' },
     ] } }),
   ];
-  const disabled = await mixedExport(records, { ...options, images: false },
+  const disabled = await mixedExport(records, { ...options, images: defaults.images },
     () => assert.fail('Image export is disabled')).promise;
-  assert.deepEqual(disabled.info.warnings, { missing: 0, unsupported: 0, placement: 1, preview: 0 });
+  assert.deepEqual(disabled.info.warnings, { missing: 0, unsupported: 0, placement: 0, preview: 0 });
   assert.match(await disabled.blob.text(), /Visible answer\n\n\[Image omitted — image export disabled\].*Associated gallery/);
   const unavailable = await mixedExport(records, options, () => status(403)).promise;
   assert.deepEqual(unavailable.info.warnings, { missing: 1, unsupported: 0, placement: 1, preview: 0 });
@@ -396,14 +550,21 @@ test('image delivery tries the original, then the available full rendition befor
 test('cancelling the export aborts a pending public image without attempting a preview', async () => {
   const controller = new AbortController();
   const entered = deferred();
+  const marker = '\uE200image_group\uE202turn0image0\uE201';
   const { fetch } = simulated(() => json(page([
-    record('a', 'assistant', '![Example](' + publicHost + '/image.png)'),
+    record('a', 'assistant', marker, { metadata: { content_references: [{
+      type: 'image_group', matched_text: marker, start_idx: 0, end_idx: marker.length,
+      images: [{ image_result: { content_url: publicHost + '/image.png', thumbnail_url: publicHost + '/preview.gif' } }],
+    }] } }),
   ])));
+  const requested = [];
   const promise = exportConversation({
-    chat, options: { ...options, range: { kind: 'all' } }, signal: controller.signal, readAccount: () => null,
+    chat, options: { ...options, range: { kind: 'all' }, images: { ...defaults.images, referenced: true } },
+    signal: controller.signal, readAccount: () => null,
     checkSource() {}, report() {},
     fetch(url, request) {
       if (url.origin === 'https://chatgpt.com') return fetch(url, request);
+      requested.push(url.pathname);
       assert.equal(url.pathname, '/image.png');
       return new Promise((_, reject) => {
         request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true });
@@ -414,4 +575,5 @@ test('cancelling the export aborts a pending public image without attempting a p
   await entered.promise;
   controller.abort();
   await assert.rejects(promise, { name: 'AbortError' });
+  assert.deepEqual(requested, ['/image.png']);
 });

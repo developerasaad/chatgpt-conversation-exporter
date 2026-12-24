@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
 import {
-  ExportError, fileLimit, messages, yieldToBrowser,
-  type Asset, type Conversation, type Message, type Part, type SourcePart,
+  ExportError, fileLimit, includesImages, messages, yieldToBrowser,
+  type Asset, type Conversation, type ImageSelection, type Message, type Part, type SourcePart,
 } from '../shared/model.ts';
 
 const pathPattern = /^images\/image-\d{3,}\.(?:png|jpg|gif|webp|avif|bmp)$/;
@@ -43,7 +43,7 @@ async function imageExtension(blob: Blob): Promise<string | undefined> {
 }
 
 export async function collectImages(
-  conversation: Conversation<SourcePart>, include: boolean, fetchImage: (id: string) => Promise<Blob>,
+  conversation: Conversation<SourcePart>, selection: ImageSelection, fetchImage: (id: string) => Promise<Blob>,
   fetchPublic: (url: string) => Promise<Blob>,
   check: () => void, signal: AbortSignal, progress: (completed: number, total: number) => void,
 ): Promise<{ conversation: Conversation; files: SavedImage[]; warnings: Warnings }> {
@@ -61,9 +61,8 @@ export async function collectImages(
     }
     for (const part of message.parts) {
       if (part.type === 'marker' && part.reason === 'unsupported') warnings.unsupported++;
-      if (part.type !== 'asset') continue;
+      if (part.type !== 'asset' || !selection[part.category]) continue;
       if (part.boundary) warnings.placement++;
-      if (!include) continue;
       const key = identity(part);
       if (key) {
         const first = candidates.get(key);
@@ -81,7 +80,7 @@ export async function collectImages(
 
   const files: SavedImage[] = [];
   const resolved = new Map<string, string>();
-  if (include) {
+  if (candidates.size || unresolvable) {
     const queue = [...candidates];
     const total = queue.length + unresolvable;
     let completed = unresolvable;
@@ -90,7 +89,7 @@ export async function collectImages(
     warnings.missing = unresolvable;
     const results: (Omit<SavedImage, 'path'> & { extension: string; preview: boolean })[] = [];
     let stopped = false;
-    if (total) progress(completed, total);
+    progress(completed, total);
     async function collect(): Promise<void> {
       try {
         while (next < queue.length && !stopped) {
@@ -143,12 +142,15 @@ export async function collectImages(
     }
   }
 
+  const omitted = includesImages(selection) ? { description: 'Image omitted — image category not selected' } : {};
   function outputParts(part: Asset): Part[] {
-    const key = identity(part);
+    const selected = selection[part.category];
+    const key = selected ? identity(part) : undefined;
     const path = key ? resolved.get(key) : undefined;
     const placement = part.join ? { join: true as const } : {};
     const image: Part = path ? { type: 'image', path, ...placement }
-      : { type: 'marker', reason: include ? 'unavailable' : 'omitted', ...placement };
+      : selected ? { type: 'marker', reason: 'unavailable', ...placement }
+      : { type: 'marker', reason: 'omitted', ...omitted, ...placement };
     const description = [part.caption, part.provenance].filter(Boolean).join(' · ');
     return description ? [image, { type: 'text', text: ' (' + description + ')', join: true, literal: true }] : [image];
   }

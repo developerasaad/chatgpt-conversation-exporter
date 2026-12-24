@@ -1,6 +1,9 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
-import { customCount, errorCode, errors, object, optionsFrom, savedChat, type Options } from '../shared/model.ts';
+import {
+  customCount, errorCode, errors, imageCategories, includesImages, object, optionsFrom, preferencesFrom, savedChat,
+  type ImageSelection, type Options,
+} from '../shared/model.ts';
 import {
   active, display, jobKey, preferencesKey, type DisplayJob, type Job,
 } from '../shared/protocol.ts';
@@ -15,7 +18,10 @@ function get<T extends HTMLElement>(id: string, type: { new(): T }): T {
 const form = get('configuration', HTMLFormElement);
 const range = get('range', HTMLSelectElement);
 const custom = get('custom', HTMLInputElement);
-const images = get('images', HTMLInputElement);
+const uploaded = get('uploaded', HTMLInputElement);
+const generated = get('generated', HTMLInputElement);
+const referenced = get('referenced', HTMLInputElement);
+const imageControls = { uploaded, generated, referenced };
 const loading = get('loading', HTMLParagraphElement);
 const action = get('action', HTMLButtonElement);
 const formError = get('form-error', HTMLParagraphElement);
@@ -42,10 +48,14 @@ function setText(element: HTMLElement, value: string) {
   element.hidden = !value;
 }
 
+function selectedImages(): ImageSelection {
+  return { uploaded: uploaded.checked, generated: generated.checked, referenced: referenced.checked };
+}
+
 function collect(): Options | undefined {
   const format = new FormData(form).get('format');
   return optionsFrom({
-    format, images: images.checked, range: { kind: range.value, count: custom.value },
+    format, images: selectedImages(), range: { kind: range.value, count: custom.value },
   });
 }
 
@@ -60,7 +70,7 @@ function formState(): void {
     : !validCustom ? 'Enter a positive whole number of exchanges.' : formFailure;
   setText(formError, message);
   action.disabled = !ready || pending || !supported || !validCustom;
-  setText(fileHint, images.checked ? 'Downloads a ZIP when images are saved.' :
+  setText(fileHint, includesImages(selectedImages()) ? 'Downloads a ZIP when images are saved.' :
     'Downloads a ' + String(new FormData(form).get('format')).toUpperCase() + ' file.');
 }
 
@@ -77,7 +87,7 @@ function restorePreferences(options: Options): void {
   }
   range.value = options.range.kind;
   custom.value = options.range.kind === 'custom' ? options.range.count : '';
-  images.checked = options.images;
+  for (const category of imageCategories) imageControls[category].checked = options.images[category];
 }
 
 async function send(kind: string, extras: object = {}): Promise<Record<string, unknown>> {
@@ -258,7 +268,7 @@ async function initialize(): Promise<void> {
     send('status'),
   ]);
   tab = tabs[0];
-  const options = optionsFrom(saved[preferencesKey]);
+  const options = preferencesFrom(saved[preferencesKey]);
   if (options) restorePreferences(options);
   if (errorCode(response.error)) formFailure = errors[response.error];
   for (;;) {

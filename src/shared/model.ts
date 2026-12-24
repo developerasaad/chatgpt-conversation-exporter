@@ -6,13 +6,18 @@ export const ranges = ['all', '10', '20', '50', 'custom'] as const;
 
 export type Format = typeof formats[number];
 export type Range = { kind: 'all' | '10' | '20' | '50' } | { kind: 'custom'; count: string };
+export const imageCategories = ['uploaded', 'generated', 'referenced'] as const;
+export type ImageSelection = Record<Asset['category'], boolean>;
+
 export interface Options {
   format: Format;
   range: Range;
-  images: boolean;
+  images: ImageSelection;
 }
 
-export const defaults: Options = { format: 'txt', range: { kind: 'all' }, images: false };
+export const defaults: Options = {
+  format: 'txt', range: { kind: 'all' }, images: { uploaded: false, generated: false, referenced: false },
+};
 
 export function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -38,10 +43,25 @@ export function optionsFrom(value: unknown): Options | undefined {
   const range = object(data?.range);
   const format = formats.find(item => item === data?.format);
   const kind = ranges.find(item => item === range?.kind);
-  if (!format || !kind || typeof data?.images !== 'boolean') return;
-  if (kind !== 'custom') return { format, range: { kind }, images: data.images };
+  const { uploaded, generated, referenced } = object(data?.images) ?? {};
+  if (!format || !kind || typeof uploaded !== 'boolean' ||
+      typeof generated !== 'boolean' || typeof referenced !== 'boolean') return;
+  const images = { uploaded, generated, referenced };
+  if (kind !== 'custom') return { format, range: { kind }, images };
   const count = customCount(range?.count);
-  return count === undefined ? undefined : { format, range: { kind, count: String(count) }, images: data.images };
+  return count === undefined ? undefined : { format, range: { kind, count: String(count) }, images };
+}
+
+export function preferencesFrom(value: unknown): Options | undefined {
+  const data = object(value);
+  const enabled = data?.images === true;
+  return optionsFrom(data) ?? optionsFrom({
+    ...data, images: { uploaded: enabled, generated: enabled, referenced: enabled },
+  });
+}
+
+export function includesImages(selection: ImageSelection): boolean {
+  return imageCategories.some(category => selection[category]);
 }
 
 export function rangeCount(range: Range): number | undefined {
@@ -71,7 +91,7 @@ export interface ImageReference extends PartPlacement { type: 'image'; path: str
 export type Part = TextPart | Marker | ImageReference;
 export interface Asset extends PartPlacement {
   type: 'asset';
-  category: 'uploaded' | 'generated' | 'referenced';
+  category: typeof imageCategories[number];
   id?: string;
   url?: string;
   rendition?: string;

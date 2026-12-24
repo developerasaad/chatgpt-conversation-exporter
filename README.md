@@ -46,7 +46,7 @@ The package command builds the unpacked extension in `dist/` and verifies the ve
 
 Manual testing of the released v1.0.2 build in desktop Chrome confirmed all 26 expected files in a real conversation export, including 14 Created files and 12 Attachments. Availability can vary by file type, access, and age. Expired files, access restrictions, and unsupported file references can leave files unavailable. Web exports may use an available rendition or preview when the original is unavailable. Each file is capped at 64 MiB, with provisional 256 MiB limits on the combined export and final download.
 
-The acquisition update retries eligible requests that go 120 seconds without headers or new body bytes. Responses can continue for as long as data keeps arriving within that interval. Automated tests cover up to 100 history pages. The previously failing long conversation still requires manual verification in Chrome.
+The acquisition update retries eligible requests that go 120 seconds without headers or new body bytes. Responses can continue for as long as data keeps arriving within that interval. Automated tests cover up to 100 history pages. Manual testing in Chrome confirmed that the previously failing conversation and longer chats now export successfully.
 
 ## Licensing and contributions
 

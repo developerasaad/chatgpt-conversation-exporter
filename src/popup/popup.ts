@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Asaad Khan.
 // Licensed under the project's source-available license. See LICENSE.
+import restorationPrompt from '../../Context-Restoration.txt';
 import {
   customCount, errorCode, errors, fileCategories, includesFiles, object, optionsFrom, preferencesFrom, savedChat,
   type FileSelection, type Options,
@@ -33,6 +34,8 @@ const retryDetail = get('retry-detail', HTMLParagraphElement);
 const progress = get('progress', HTMLProgressElement);
 const warningsList = get('warnings', HTMLUListElement);
 const summary = get('file-summary', HTMLDivElement);
+const copyRestoration = get('copy-restoration', HTMLButtonElement);
+const copyLabel = copyRestoration.textContent;
 const name = get('filename', HTMLElement);
 const counts = get('file-counts', HTMLParagraphElement);
 const actionError = get('action-error', HTMLParagraphElement);
@@ -42,6 +45,8 @@ let job: DisplayJob | undefined;
 let pending = false;
 let formFailure = '';
 let ready = false;
+let copying = false;
+let copyFeedback: number | undefined;
 
 function setHidden(element: HTMLElement, hidden: boolean): void {
   if (element.hidden !== hidden) element.hidden = hidden;
@@ -188,6 +193,8 @@ function show(next?: DisplayJob): void {
   if (changed) {
     content.scrollTop = 0;
     setText(actionError, '');
+    window.clearTimeout(copyFeedback);
+    if (copyRestoration.textContent !== copyLabel) copyRestoration.textContent = copyLabel;
   }
   const state = job?.state;
   renderResult(state?.stage === 'completed' || state?.stage === 'warnings' ? job?.file : undefined);
@@ -235,10 +242,10 @@ function show(next?: DisplayJob): void {
       label = state.cancelling ? 'Cancelling download' : 'Downloading';
       description = 'Waiting for Chrome to finish.';
       break;
-    case 'completed': label = 'Download complete'; break;
+    case 'completed':
     case 'warnings':
       label = 'Download complete';
-      description = 'See warnings below.';
+      description = 'Attach your export to a new AI session and paste this prompt.';
       break;
     case 'cancelled': label = 'Export cancelled'; break;
     case 'failed':
@@ -250,6 +257,25 @@ function show(next?: DisplayJob): void {
   setText(retryDetail, retry);
   if (detail.textContent !== description) detail.textContent = description;
 }
+
+copyRestoration.addEventListener('click', async () => {
+  if (!job || summary.hidden || copying) return;
+  const requestedJob = job;
+  copying = true;
+  let feedback: string;
+  try {
+    await navigator.clipboard.writeText(restorationPrompt);
+    feedback = 'Copied';
+  } catch {
+    feedback = 'Could not copy. Try again.';
+  } finally {
+    copying = false;
+  }
+  if (!sameView(requestedJob, job)) return;
+  window.clearTimeout(copyFeedback);
+  setText(copyRestoration, feedback);
+  copyFeedback = window.setTimeout(() => { copyRestoration.textContent = copyLabel; }, 2_000);
+});
 
 form.addEventListener('submit', event => {
   event.preventDefault();

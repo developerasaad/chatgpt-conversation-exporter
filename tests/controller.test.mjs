@@ -454,9 +454,10 @@ test('popup restores a running job and renders final stages, outcomes and repeat
   const { fileURLToPath } = await import('node:url');
   const { outputFiles: [bundle] } = await build({
     entryPoints: [fileURLToPath(new URL('../src/popup/popup.ts', import.meta.url))],
-    bundle: true, write: false, platform: 'browser', format: 'iife',
+    bundle: true, write: false, platform: 'browser', format: 'iife', loader: { '.txt': 'text' },
   });
   const html = await readFile(new URL('../src/popup/index.html', import.meta.url), 'utf8');
+  const prompt = await readFile(new URL('../Context-Restoration.txt', import.meta.url), 'utf8');
   const dom = new JSDOM(html, { runScripts: 'outside-only' });
   try {
     const wait = () => new Promise(resolve => setImmediate(resolve));
@@ -487,9 +488,27 @@ test('popup restores a running job and renders final stages, outcomes and repeat
         return { ok: true };
       } },
     };
+    const copied = [];
+    let rejectClipboard = false;
+    let resetCopyLabel;
+    Object.defineProperty(dom.window.navigator, 'clipboard', { value: {
+      async writeText(value) {
+        if (rejectClipboard) throw new dom.window.DOMException('Clipboard blocked', 'NotAllowedError');
+        copied.push(value);
+      },
+    } });
+    dom.window.setTimeout = (callback, delay) => {
+      assert.equal(delay, 2_000);
+      resetCopyLabel = callback;
+      return 1;
+    };
+    dom.window.clearTimeout = () => { resetCopyLabel = undefined; };
     dom.window.eval(bundle.text);
     const element = id => dom.window.document.getElementById(id);
     const action = element('action');
+    const copyPrompt = element('copy-restoration');
+    const copyLabel = 'Copy restoration prompt';
+    const guidance = 'Attach your export to a new AI session and paste this prompt.';
     const content = element('state-content');
     const warnings = element('warnings');
     const summary = element('file-summary');
@@ -506,6 +525,7 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     }
     assert.equal(element('configuration').hidden, true);
     assert.equal(element('loading').hidden, false);
+    assert.ok(copyPrompt.closest('[hidden]'));
     initial.resolve();
     await wait();
     assert.equal(element('configuration').hidden, true);
@@ -552,6 +572,7 @@ test('popup restores a running job and renders final stages, outcomes and repeat
       assert.equal(progress.hidden, false);
       assert.equal(progress.hasAttribute('value'), false);
       assert.equal(summary.hidden, true);
+      assert.ok(copyPrompt.closest('[hidden]'));
       assert.equal(warnings.hidden, true);
       assert.equal(action.textContent, 'Cancel');
       assert.equal(dom.window.document.activeElement, action);
@@ -561,12 +582,24 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     assert.equal(element('job-detail').textContent, 'Waiting for Chrome to finish.');
     await render({ stage: 'completed' }, file);
     assert.equal(element('job-heading').textContent, 'Download complete');
-    assert.equal(element('job-detail').textContent, '');
+    assert.equal(element('job-detail').textContent, guidance);
     assert.equal(progress.hidden, true);
     assert.equal(summary.hidden, false);
     assert.equal(warnings.hidden, true);
     assert.equal(element('filename').textContent, file.name);
     assert.equal(action.textContent, 'Done');
+    assert.equal(copyPrompt.closest('[hidden]'), null);
+    assert.equal(copyPrompt.textContent, copyLabel);
+    assert.ok(!content.textContent.includes(prompt.trim()));
+    copyPrompt.click();
+    assert.notEqual(copyPrompt.textContent, 'Copied');
+    await wait();
+    assert.deepEqual(copied, [prompt]);
+    assert.equal(copyPrompt.textContent, 'Copied');
+    assert.equal(element('action'), action);
+    assert.equal(action.textContent, 'Done');
+    resetCopyLabel();
+    assert.equal(copyPrompt.textContent, copyLabel);
     action.click();
     await wait();
     assert.deepEqual(requests.map(message => message.kind), ['status', 'dismiss']);
@@ -604,7 +637,18 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     cancellation.resolve({ ok: false, error: 'interrupted' });
     await wait();
     assert.equal(element('job-heading').textContent, 'Download complete');
-    assert.equal(element('job-detail').textContent, 'See warnings below.');
+    assert.equal(element('job-detail').textContent, guidance);
+    assert.equal(copyPrompt.closest('[hidden]'), null);
+    rejectClipboard = true;
+    copyPrompt.click();
+    await wait();
+    assert.equal(copyPrompt.textContent, 'Could not copy. Try again.');
+    assert.deepEqual(copied, [prompt]);
+    rejectClipboard = false;
+    copyPrompt.click();
+    await wait();
+    assert.equal(copyPrompt.textContent, 'Copied');
+    assert.deepEqual(copied, [prompt, prompt]);
     assert.equal(element('action-error').hidden, true);
     assert.equal(action.textContent, 'Done');
     assert.equal(action.getAttribute('aria-disabled'), 'false');
@@ -632,6 +676,9 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     assert.equal(warnings.hidden, true);
     assert.equal(warnings.children.length, 0);
     assert.equal(element('configuration').hidden, false);
+    assert.ok(copyPrompt.closest('[hidden]'));
+    assert.equal(copyPrompt.textContent, copyLabel);
+    assert.equal(resetCopyLabel, undefined);
 
     for (const [state, title, description] of [
       [{ stage: 'cancelled' }, 'Export cancelled', ''],
@@ -645,6 +692,10 @@ test('popup restores a running job and renders final stages, outcomes and repeat
       assert.equal(summary.hidden, true);
       assert.equal(warnings.hidden, true);
       assert.equal(action.textContent, 'Try again');
+      assert.ok(copyPrompt.closest('[hidden]'));
+      copyPrompt.click();
+      await wait();
+      assert.deepEqual(copied, [prompt, prompt]);
       action.click();
       await wait();
       assert.equal(element('configuration').hidden, false);

@@ -118,7 +118,9 @@ button:is(:disabled, [aria-disabled="true"]) { background: var(--surface); color
 .error, [data-tone="failed"] h2 { color: var(--error); }
 [data-tone="completed"] h2 { color: var(--success); }
 [data-tone="warnings"] h2, #warnings { color: var(--warning); }
-#file-summary { border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow-wrap: anywhere; }
+#file-summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+#copy-restoration { block-size: 36px; font-size: 13px; line-height: 1.3; }
+.file-details { border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow-wrap: anywhere; }
 #file-summary strong { display: block; font-size: 13px; font-weight: 600; }
 #file-counts { margin-top: 3px; }
 #warnings { margin: 0; padding-inline-start: 18px; }

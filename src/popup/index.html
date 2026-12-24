@@ -61,10 +61,13 @@ Licensed under the project's source-available license. See LICENSE.
         <progress id="progress" aria-label="Export progress" hidden></progress>
         <p id="retry-detail" role="status" hidden></p>
         <div id="file-summary" hidden>
-          <strong id="filename"></strong>
-          <p id="file-counts"></p>
+          <button id="copy-restoration" type="button" class="secondary" aria-live="polite">Copy restoration prompt</button>
+          <div class="file-details">
+            <strong id="filename"></strong>
+            <p id="file-counts"></p>
+          </div>
         </div>
-        <ul id="warnings" hidden></ul>
+        <ul id="warnings" aria-label="Export warnings" hidden></ul>
         <p id="action-error" class="error" role="status" hidden></p>
       </section>
     </div>

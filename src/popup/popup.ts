@@ -244,7 +244,7 @@ function show(next?: DisplayJob): void {
       break;
     case 'completed':
     case 'warnings':
-      label = 'Download complete';
+      label = state.stage === 'warnings' ? 'Done with warnings' : 'Download complete';
       description = 'Attach your export to a new AI session and paste this prompt.';
       break;
     case 'cancelled': label = 'Export cancelled'; break;

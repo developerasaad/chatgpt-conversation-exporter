@@ -636,7 +636,7 @@ test('popup restores a running job and renders final stages, outcomes and repeat
     await render({ stage: 'warnings' }, warnedFile);
     cancellation.resolve({ ok: false, error: 'interrupted' });
     await wait();
-    assert.equal(element('job-heading').textContent, 'Download complete');
+    assert.equal(element('job-heading').textContent, 'Done with warnings');
     assert.equal(element('job-detail').textContent, guidance);
     assert.equal(copyPrompt.closest('[hidden]'), null);
     rejectClipboard = true;

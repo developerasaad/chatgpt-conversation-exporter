@@ -23,7 +23,7 @@ Use desktop Chrome 148 or newer.
 
 ## Continue in a fresh session
 
-Export the conversation and attach the transcript to a new AI session. Select **Copy restoration prompt** after the download finishes, paste it into the new session, and submit it with the attachment. You can also copy the text directly from [Context-Restoration.txt](Context-Restoration.txt).
+Export the conversation and attach the transcript to a new AI session. Select **Copy restoration prompt** after the download finishes, paste it into the new session, and submit it with the attachment. For builds without the copy button, use [Context-Restoration.txt](Context-Restoration.txt).
 
 For a ZIP export, extract the archive if the AI platform cannot read it directly. Attach the transcript and relevant accompanying files. Keep the extracted folders together when opening the transcript so its relative file links resolve.
 
@@ -41,7 +41,7 @@ npm run package
 
 Load `dist/` for local testing. Packaging builds and checks the extension ZIP in `release/`. The maintainer uses the manually dispatched **Build and release** workflow and verifies the exact candidate commit before publication.
 
-The maintainer tested saved-chat exports in desktop Chrome with real conversations. The new copy button has automated coverage and still needs manual Chrome verification. Attachment availability depends on ChatGPT's delivery and account access. Public image access can also be restricted. Each file is capped at 64 MiB, with provisional 256 MiB limits on the combined export and final download.
+The maintainer manually verified the file-export build in desktop Chrome with real ChatGPT conversations. The new copy button has automated coverage and still needs manual Chrome verification. Attachment availability depends on ChatGPT's delivery and account access. Public image access can also be restricted. Each file is capped at 64 MiB, with provisional 256 MiB limits on the combined export and final download.
 
 ## Licensing and contributions
 

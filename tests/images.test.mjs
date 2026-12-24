@@ -319,7 +319,7 @@ test('public redirects, local destinations and blocked responses stay unavailabl
   assert.equal(output.match(/\[Image unavailable\]/g)?.length, 7);
   assert.equal(output.match(/remains/g)?.length, 7);
   assert.doesNotMatch(output, /user:pass|127\.1|server\.local/);
-  assert.equal(requests.filter(url => url.startsWith(publicHost)).length, 3);
+  assert.equal(requests.filter(url => url.startsWith(publicHost)).length, 2);
   assert.doesNotMatch(requests.join('\n'), /sensitive|server\.local|insecure\.png/);
 
   const disabled = mixedExport(records, { ...options, images: false }, () => assert.fail('Images disabled'));
@@ -381,8 +381,10 @@ test('image delivery tries the original, then the available full rendition befor
     images: [{ image_result: { title: 'Example image', original_content_url: publicHost + '/original.png',
       content_url: publicHost + '/available.png', thumbnail_url: publicHost + '/preview.gif' } }],
   }] } })];
-  const { promise, requests } = mixedExport(records, { ...options, range: { kind: 'all' } }, url =>
-    url.pathname === '/original.png' ? status(404) : imageResponse(png, 'image/png'));
+  const { promise, requests } = mixedExport(records, { ...options, range: { kind: 'all' } }, url => {
+    if (url.pathname === '/original.png') throw new TypeError('Browser rejected public original');
+    return imageResponse(png, 'image/png');
+  });
   const { info, blob } = await promise;
   assert.equal(info.images, 1);
   assert.equal(info.warnings.preview, 1);

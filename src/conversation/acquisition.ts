@@ -301,10 +301,10 @@ export function createAcquisition(context: Context) {
         const reason = failure.code === 'imageStall' ? 'inactivity'
           : failure.code === 'timeout' ? 'timeout' : failure.code === 'network' ? 'network' : undefined;
         const retryable = failure.status === undefined ? reason !== undefined : transient.has(failure.status);
-        // Fetch hides the difference between a connection failure and browser
-        // access restrictions. Bound retries for public requests without headers.
-        const attempts = kind === 'publicImage' && !receivedHeaders && reason === 'network' ? 2 : 3;
-        if (!retryable || attempt >= attempts || delay > 60_000) throw failure;
+        // A public request rejected before headers may have been blocked by
+        // the browser. Let the collector try the next verified source instead.
+        const rejectedPublicRequest = kind === 'publicImage' && !receivedHeaders && reason === 'network';
+        if (!retryable || rejectedPublicRequest || attempt === 3 || delay > 60_000) throw failure;
         const retry: RequestProgress = { kind, attempt, delay };
         if (failure.status !== undefined) retry.status = failure.status;
         else if (reason) retry.reason = reason;

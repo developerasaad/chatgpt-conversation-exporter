@@ -443,7 +443,7 @@ test('popup restores a running job before showing configuration and keeps the sa
       [{ kind: 'imageMetadata', attempt: 1, delay: 2000, reason: 'timeout' }, /Image lookup timed out/],
       [{ kind: 'image', attempt: 1, delay: 2000, reason: 'inactivity' }, /stalled while waiting for data/],
       [{ kind: 'image', attempt: 1, delay: 7000, status: 429 }, /HTTP 429.*7 s/],
-      [{ kind: 'publicImage', attempt: 1, delay: 2000, reason: 'network' }, /connection or browser access/],
+      [{ kind: 'publicImage', attempt: 1, delay: 2000, reason: 'network' }, /failed with a network error/],
     ]) {
       const reply = await showRetry(request);
       assert.match(reply, expected);

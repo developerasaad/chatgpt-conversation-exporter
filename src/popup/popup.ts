@@ -113,9 +113,7 @@ function requestText(request?: RequestProgress): string {
     if (request.status !== undefined) outcome = ' returned HTTP ' + request.status;
     else if (request.reason === 'inactivity') outcome = ' stalled while waiting for data';
     else if (request.reason === 'timeout') outcome = ' timed out';
-    else if (request.reason === 'network') {
-      outcome = request.kind === 'publicImage' ? ' failed (connection or browser access)' : ' failed with a network error';
-    }
+    else if (request.reason === 'network') outcome = ' failed with a network error';
     return label + outcome + '. Retrying in ' + Math.ceil(request.delay / 1000) + ' s.';
   }
   return label + ' request, attempt ' + request.attempt + '.';

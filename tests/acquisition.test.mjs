@@ -407,7 +407,7 @@ test('the image deadline bounds both progressing transfers and retry backoff', a
   });
 });
 
-test('confirmed public access failures stop immediately and ambiguous ones get one retry', async () => {
+test('public access denials and ambiguous failures before headers skip retry', async () => {
   for (const code of [401, 403, 404]) {
     let attempts = 0;
     const { source, updates } = binarySource({ fetch: async () => { attempts++; return status(code); } });
@@ -420,6 +420,20 @@ test('confirmed public access failures stop immediately and ambiguous ones get o
     fetch: async () => { attempts++; throw new TypeError('Browser fetch failed'); },
   });
   await assert.rejects(source.publicImage(imageUrl), kind('network'));
+  assert.equal(attempts, 1);
+  assert.deepEqual(updates, [{ kind: 'publicImage', attempt: 1 }]);
+});
+
+test('a public image stream that fails after headers can still retry', async () => {
+  let attempts = 0;
+  const { source, updates } = binarySource({
+    fetch: async () => {
+      if (++attempts === 2) return new Response(png, { headers: { 'Content-Type': 'image/png' } });
+      const body = new ReadableStream({ start(controller) { controller.error(new TypeError('Fixture stream reset')); } });
+      return new Response(body, { headers: { 'Content-Type': 'image/png' } });
+    },
+  });
+  assert.deepEqual(new Uint8Array(await (await source.publicImage(imageUrl)).arrayBuffer()), png);
   assert.equal(attempts, 2);
   assert.deepEqual(updates.filter(update => update.delay), [
     { kind: 'publicImage', attempt: 1, delay: 2000, reason: 'network' },
